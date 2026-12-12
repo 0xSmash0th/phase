@@ -9,8 +9,8 @@ use crate::types::ability::{
     AbilityProvenance, AdditionalCost, AdditionalCostInstancePayment, AdditionalCostOrigin,
     BasicLandType, CastTimingPermission, CastVariantPaid, CastingPermission, CastingRestriction,
     CharacteristicSetRef, ChosenAttribute, ChosenSubtypeKind, CostPaidObjectSnapshot,
-    DamageKindFilter, ExiledSpellRider, ModalChoice, ReplacementDefinition, SeatDirection,
-    SolveCondition, SpellCastingOption, StaticDefinition, TriggerBaseSetInstanceRef,
+    DamageKindFilter, ExiledSpellRider, ModalChoice, ReplacementDefinition, ResolvedAbility,
+    SeatDirection, SolveCondition, SpellCastingOption, StaticDefinition, TriggerBaseSetInstanceRef,
     TriggerDefinition, TriggerDefinitionOccurrenceRef, TriggerEntry, TriggerOccurrenceState,
     TriggerPrintedOrigin,
 };
@@ -437,14 +437,35 @@ pub struct EmblemSource {
     pub printing: DisplayOnly<Option<SharedPrinting>>,
 }
 
-/// CR 607.1d + CR 607.5 + CR 400.7: an emblem's pairing identity — the exact
-/// object that created it and the copiable-value set of the ability that
-/// created it. Only exiles made by that object's characteristic abilities of
-/// the same set are "exiled with" it for the emblem.
+/// CR 607.1d + CR 607.5 + CR 400.7: the pairing identity of an emblem or a
+/// token: the exact object whose ability created it and the copiable-value set
+/// of that ability. Only exiles made by that object's characteristic abilities
+/// of the same set are "exiled with" it for the emblem (CR 607.2a), and only
+/// that object's linked ability of the same set reads the tokens "created
+/// with" it (CR 607.2c).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LinkedAbilitySource {
     pub creator: ObjectIncarnationRef,
     pub characteristic_set: CharacteristicSetRef,
+}
+
+impl LinkedAbilitySource {
+    /// CR 607.1 + CR 607.5 + CR 400.7 + CR 113.7a: the pair of an activated or
+    /// triggered ability: its source as the incarnation captured when the
+    /// ability was put on the stack (so a source that has since left the
+    /// battlefield still names the object that created the ability), and the
+    /// characteristic set the ability came from. A granted ability, or one
+    /// whose provenance is unknown, has no pair: every link read through it
+    /// fails closed.
+    pub(crate) fn of_ability(state: &GameState, ability: &ResolvedAbility) -> Option<Self> {
+        match ability.source_ability_provenance()? {
+            AbilityProvenance::Characteristic(characteristic_set) => Some(Self {
+                creator: ability.source_ref(state)?,
+                characteristic_set,
+            }),
+            AbilityProvenance::Granted => None,
+        }
+    }
 }
 
 /// CR 607.2a + CR 607.5: the characteristic occurrence within the supplying set.
@@ -1712,8 +1733,10 @@ pub struct GameObject {
     /// id + incarnation) that was the source of the ability that created it — the
     /// object an emblem ability's "cards exiled with [that object]" refers to —
     /// and the copiable-value set of that ability, which its exile-performing
-    /// partners must share. `None` for every non-emblem object, and for an emblem
-    /// whose creating ability is not attributable. Written once in `create_emblem`.
+    /// partners must share. `None` for an object no attributable linked ability
+    /// created. Written once at an emblem's creation (`create_emblem`) or a token's
+    /// birth (`effects::token`, `effects::token_copy`, and the journal replay),
+    /// never copied (CR 707.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_ability_source: Option<LinkedAbilitySource>,
 
@@ -2295,7 +2318,7 @@ fn _gameobject_partition_is_total(o: &GameObject) {
         is_conspiracy: _,
         agenda_name_count: _,
         emblem_source: _,
-        // omitted-safe-by-write-site: written once at emblem creation, immutable after.
+        // omitted-safe-by-write-site: written once at emblem creation or token birth, immutable after.
         linked_ability_source: _,
         is_token: _,
         is_copy: _,

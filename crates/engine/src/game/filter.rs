@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::game::combat;
 use crate::game::crew_payment::CrewHistoryPair;
 use crate::game::game_object::GameObject;
+use crate::game::game_object::LinkedAbilitySource;
 use crate::game::game_object::ObjectIncarnationRefExt;
 use crate::game::keywords::HeldObject;
 use crate::game::players::LinkedExilePile;
@@ -329,6 +330,7 @@ fn filter_prop_uses_object_population(prop: &FilterProp) -> bool {
         | FilterProp::SaddledSource
         | FilterProp::CrewedThisTurn { .. }
         | FilterProp::ConvokedSource
+        | FilterProp::PutOntoBattlefieldWithSource
         | FilterProp::ProtectorMatches { .. }
         | FilterProp::Untapped
         | FilterProp::HasHasteOrControlledSinceTurnBegan
@@ -956,6 +958,7 @@ fn filter_prop_characteristic_reads_at(prop: &FilterProp, depth: u32) -> Charact
         | FilterProp::SaddledSource
         | FilterProp::CrewedThisTurn { .. }
         | FilterProp::ConvokedSource
+        | FilterProp::PutOntoBattlefieldWithSource
         | FilterProp::Foretold
         | FilterProp::HasAdventure
         | FilterProp::WasKicked
@@ -1191,6 +1194,7 @@ fn entered_object_perturbs_filter_prop(
         | FilterProp::SaddledSource
         | FilterProp::CrewedThisTurn { .. }
         | FilterProp::ConvokedSource
+        | FilterProp::PutOntoBattlefieldWithSource
         | FilterProp::ProtectorMatches { .. }
         | FilterProp::Untapped
         | FilterProp::HasHasteOrControlledSinceTurnBegan
@@ -3270,6 +3274,7 @@ fn filter_prop_contains_input(
             | FilterProp::SaddledSource
             | FilterProp::CrewedThisTurn { .. }
             | FilterProp::ConvokedSource
+            | FilterProp::PutOntoBattlefieldWithSource
             | FilterProp::ProtectorMatches { .. }
             | FilterProp::HasHasteOrControlledSinceTurnBegan
             | FilterProp::WithKeyword { .. }
@@ -4070,6 +4075,7 @@ fn declared_group_controller(prop: &mut FilterProp) -> Option<&mut ControllerRef
         | FilterProp::SaddledSource
         | FilterProp::CrewedThisTurn { .. }
         | FilterProp::ConvokedSource
+        | FilterProp::PutOntoBattlefieldWithSource
         | FilterProp::HasHasteOrControlledSinceTurnBegan
         | FilterProp::WithKeyword { .. }
         | FilterProp::HasKeywordKind { .. }
@@ -4672,6 +4678,7 @@ fn absent_search_property_truth(prop: &FilterProp) -> Option<bool> {
         | FilterProp::SaddledSource
         | FilterProp::CrewedThisTurn { .. }
         | FilterProp::ConvokedSource
+        | FilterProp::PutOntoBattlefieldWithSource
         | FilterProp::ProtectorMatches { .. }
         | FilterProp::HasHasteOrControlledSinceTurnBegan
         | FilterProp::WithKeyword { .. }
@@ -7397,6 +7404,7 @@ fn record_property_threshold_reads_candidate(prop: &FilterProp) -> bool {
         | FilterProp::SaddledSource
         | FilterProp::CrewedThisTurn { .. }
         | FilterProp::ConvokedSource
+        | FilterProp::PutOntoBattlefieldWithSource
         | FilterProp::ProtectorMatches { .. }
         | FilterProp::HasHasteOrControlledSinceTurnBegan
         | FilterProp::WithKeyword { .. }
@@ -10632,6 +10640,7 @@ pub(super) fn filter_reads_pt(filter: &TargetFilter) -> bool {
             | FilterProp::SaddledSource
             | FilterProp::CrewedThisTurn { .. }
             | FilterProp::ConvokedSource
+            | FilterProp::PutOntoBattlefieldWithSource
             | FilterProp::ProtectorMatches { .. }
             | FilterProp::HasHasteOrControlledSinceTurnBegan
             | FilterProp::WithKeyword { .. }
@@ -11202,6 +11211,7 @@ fn spell_record_matches_property(record: &SpellCastRecord, prop: &FilterProp) ->
         | FilterProp::SaddledSource
         | FilterProp::CrewedThisTurn { .. }
         | FilterProp::ConvokedSource
+        | FilterProp::PutOntoBattlefieldWithSource
         | FilterProp::ProtectorMatches { .. }
         | FilterProp::Untapped
         | FilterProp::HasHasteOrControlledSinceTurnBegan
@@ -12672,6 +12682,12 @@ fn matches_filter_prop(
         // (recorded in the source's `convoked_creatures`). Source-relative,
         // mirroring `SaddledSource`.
         FilterProp::ConvokedSource => source.convoked_creatures.contains(&object_id),
+        // CR 607.2c + CR 603.10a + CR 113.7a: the evaluating ability of the filter source, by its push-time pair; no name or controller is read.
+        FilterProp::PutOntoBattlefieldWithSource => source
+            .ability
+            .filter(|ability| ability.source_id == source.id)
+            .and_then(|ability| LinkedAbilitySource::of_ability(state, ability))
+            .is_some_and(|pair| obj.linked_ability_source == Some(pair)),
         // CR 702.122b + CR 702.122c + CR 400.7: crew-payment relation, answered
         // from the per-turn crew ledger by exact incarnations.
         FilterProp::CrewedThisTurn { relation } => matches_crew_relation(
@@ -14277,6 +14293,7 @@ fn zone_change_record_matches_property(
         }
         FilterProp::SaddledSource
         | FilterProp::ConvokedSource
+        | FilterProp::PutOntoBattlefieldWithSource
         | FilterProp::ProtectorMatches { .. }
         | FilterProp::HasHasteOrControlledSinceTurnBegan
         | FilterProp::AttachedTo { to: AttachmentReferent::Source }
@@ -31023,6 +31040,127 @@ mod tests {
             missing
         ));
     }
+
+    /// CR 607.2c + CR 400.7 + CR 607.5: "created with [this object]" matches
+    /// only an object whose latched link is the exact pair of the filter
+    /// source's own evaluating ability; its name and controller are not read.
+    #[test]
+    fn put_onto_battlefield_with_source_matches_only_the_exact_pair() {
+        use crate::game::game_object::LinkedAbilitySource;
+        use crate::types::ability::{
+            AbilityProvenance, CharacteristicSetRef, CopyEffectInstanceRef,
+        };
+
+        let mut state = setup();
+        let source = create_object(
+            &mut state,
+            CardId(1),
+            PlayerId(0),
+            "Saproling Burst".to_string(),
+            Zone::Battlefield,
+        );
+        state.objects.get_mut(&source).unwrap().incarnation = 2;
+        let other_source = create_object(
+            &mut state,
+            CardId(2),
+            PlayerId(0),
+            "Saproling Burst".to_string(),
+            Zone::Battlefield,
+        );
+        let pair = |incarnation: u64, characteristic_set: CharacteristicSetRef| {
+            Some(LinkedAbilitySource {
+                creator: ObjectIncarnationRef::of(source, incarnation),
+                characteristic_set,
+            })
+        };
+        let token = |state: &mut GameState, link: Option<LinkedAbilitySource>| {
+            let id = create_object(
+                state,
+                CardId(0),
+                PlayerId(0),
+                "Saproling".to_string(),
+                Zone::Battlefield,
+            );
+            let object = state.objects.get_mut(&id).unwrap();
+            object.is_token = true;
+            object.linked_ability_source = link;
+            id
+        };
+        let exact = token(&mut state, pair(2, CharacteristicSetRef::Own));
+        let renamed_and_given = token(&mut state, pair(2, CharacteristicSetRef::Own));
+        {
+            let object = state.objects.get_mut(&renamed_and_given).unwrap();
+            object.name = "Renamed".to_string();
+            object.controller = PlayerId(1);
+        }
+        let other_incarnation = token(&mut state, pair(1, CharacteristicSetRef::Own));
+        let copied_set = token(
+            &mut state,
+            pair(
+                2,
+                CharacteristicSetRef::Copied(CopyEffectInstanceRef {
+                    continuous_effect_id: 7,
+                    modification_index: 0,
+                }),
+            ),
+        );
+        let unlinked = token(&mut state, None);
+
+        let filter = TargetFilter::Typed(TypedFilter::default().properties(vec![
+            FilterProp::Token,
+            FilterProp::PutOntoBattlefieldWithSource,
+        ]));
+        let mut ability = ResolvedAbility::new(
+            Effect::Draw {
+                count: QuantityExpr::Fixed { value: 1 },
+                target: TargetFilter::Controller,
+            },
+            vec![],
+            source,
+            PlayerId(0),
+        );
+        ability.source_incarnation = Some(2);
+        ability.set_source_ability_provenance_recursive(Some(AbilityProvenance::Characteristic(
+            CharacteristicSetRef::Own,
+        )));
+        let matches = |state: &GameState, id: ObjectId, ctx: &FilterContext<'_>| {
+            super::matches_target_filter(state, id, &filter, ctx)
+        };
+        let ctx = FilterContext::from_ability(&ability);
+
+        assert!(matches(&state, exact, &ctx), "the exact pair");
+        assert!(
+            matches(&state, renamed_and_given, &ctx),
+            "a renamed token another player controls is still created with the source"
+        );
+        assert!(
+            !matches(&state, other_incarnation, &ctx),
+            "CR 400.7: another incarnation of the same id"
+        );
+        assert!(
+            !matches(&state, copied_set, &ctx),
+            "CR 607.5: another characteristic set"
+        );
+        assert!(!matches(&state, unlinked, &ctx), "no link");
+        let foreign = FilterContext {
+            source_id: other_source,
+            ..FilterContext::from_ability(&ability)
+        };
+        assert!(
+            !matches(&state, exact, &foreign),
+            "the evaluating ability is not the filter source's"
+        );
+        assert!(
+            !matches(&state, exact, &FilterContext::from_source(&state, source)),
+            "no evaluating ability"
+        );
+        let mut granted = ability.clone();
+        granted.set_source_ability_provenance_recursive(Some(AbilityProvenance::Granted));
+        assert!(
+            !matches(&state, exact, &FilterContext::from_ability(&granted)),
+            "a granted ability has no pair"
+        );
+    }
 }
 
 /// Building-block coverage for the characteristic-dependence classifier
@@ -31094,6 +31232,7 @@ mod characteristic_read_classification_tests {
             | FilterProp::SaddledSource
             | FilterProp::CrewedThisTurn { .. }
             | FilterProp::ConvokedSource
+            | FilterProp::PutOntoBattlefieldWithSource
             | FilterProp::HasHasteOrControlledSinceTurnBegan
             | FilterProp::WithKeyword { .. }
             | FilterProp::HasKeywordKind { .. }

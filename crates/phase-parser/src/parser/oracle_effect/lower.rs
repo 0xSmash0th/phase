@@ -5979,6 +5979,26 @@ pub(super) fn fold_token_it_has_grants_into_token_statics(def: &mut AbilityDefin
                 )
             ) {
                 static_def.affected = Some(TargetFilter::SelfRef);
+                // CR 604.3a(2) + CR 604.3a(4): a characteristic-defining ability
+                // granted to the token by the effect that created it is that
+                // token's own CDA, never an ability the token grants to itself.
+                // CR 707.9d: only the token's own CDA is left uncopied by a copy
+                // effect that provides specific values for the characteristic.
+                let mut kept = Vec::with_capacity(static_def.modifications.len());
+                for modification in std::mem::take(&mut static_def.modifications) {
+                    match modification {
+                        ContinuousModification::GrantStaticAbility { definition }
+                            if definition.characteristic_defining =>
+                        {
+                            token_statics.push(*definition)
+                        }
+                        other => kept.push(other),
+                    }
+                }
+                static_def.modifications = kept;
+                if static_def.modifications.is_empty() {
+                    continue;
+                }
             }
             token_statics.push(static_def);
         }

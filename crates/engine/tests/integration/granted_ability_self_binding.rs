@@ -1170,6 +1170,8 @@ fn cost_parts(cost: &AbilityCost) -> Vec<&AbilityCost> {
 }
 
 /// CR 201.5a: the token's granted CDA reads the granting Saproling Burst.
+/// CR 604.3a(2): the CDA granted by the creating effect is the token's own
+/// characteristic-defining static.
 #[test]
 fn saproling_burst_granted_cda_reads_the_granter() {
     let parsed = parse_oracle_text(
@@ -1184,19 +1186,21 @@ fn saproling_burst_granted_cda_reads_the_granter() {
         .iter()
         .find(|a| matches!(a.cost, Some(AbilityCost::RemoveCounter { .. })))
         .expect("the fade-counter ability");
-    assert!(matches!(*activated.effect, Effect::Unimplemented { .. }));
-    let grant = match activated.sub_ability.as_deref().map(|s| s.effect.as_ref()) {
-        Some(Effect::GenericEffect {
-            static_abilities, ..
-        }) => static_abilities[0]
-            .modifications
-            .iter()
-            .find_map(|m| match m {
-                ContinuousModification::GrantStaticAbility { definition } => Some(definition),
-                _ => None,
-            })
-            .expect("GrantStaticAbility"),
-        other => panic!("expected a GenericEffect grant, got {other:?}"),
+    let Effect::Token {
+        static_abilities, ..
+    } = activated.effect.as_ref()
+    else {
+        panic!(
+            "expected the activation to create a token, got {:?}",
+            activated.effect
+        );
+    };
+    let cdas: Vec<&StaticDefinition> = static_abilities
+        .iter()
+        .filter(|s| s.characteristic_defining)
+        .collect();
+    let [cda] = cdas.as_slice() else {
+        panic!("expected exactly one token CDA, got {static_abilities:?}");
     };
     let fade = QuantityExpr::Ref {
         qty: QuantityRef::CountersOn {
@@ -1205,7 +1209,7 @@ fn saproling_burst_granted_cda_reads_the_granter() {
         },
     };
     assert_eq!(
-        grant.modifications,
+        cda.modifications,
         vec![
             ContinuousModification::SetDynamicPower {
                 value: fade.clone()

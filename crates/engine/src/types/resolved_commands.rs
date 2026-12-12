@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::game::combat::{AttackTarget, CombatParticipation};
-use crate::game::game_object::AttachTarget;
+use crate::game::game_object::{AttachTarget, LinkedAbilitySource};
 #[cfg(feature = "test-support")]
 use crate::game::perf_counters;
 use crate::game::triggers::{ConsumedTriggerEventOccurrence, PendingTriggerContext};
@@ -917,6 +917,9 @@ pub struct ResolvedTokenCreationCommand {
     /// `skip_serializing_if` keeps the ordinary case byte-identical on the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_zone: Option<Zone>,
+    /// CR 607.2c: the creation link the birth latched; `None` when no linked ability created the token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_ability_source: Option<LinkedAbilitySource>,
     pub cause: RulesExecutionNodeRef,
 }
 

@@ -5282,6 +5282,12 @@ fn parse_type_phrase_folding_unbound<'a>(
         pos += consumed;
     }
 
+    // CR 607.2c: "tokens created with ~" names the objects the source's linked ability put onto the battlefield.
+    if let Ok((rest, prop)) = nom_target::parse_created_with_source_suffix(&lower[pos..]) {
+        properties.push(prop);
+        pos = lower.len() - rest.len();
+    }
+
     let mut exclude_chosen_type = false;
     let mut exclude_owned_by_controller: Option<ControllerRef> = None;
     let remaining_not_owned = lower[pos..].trim_start();
@@ -6769,6 +6775,7 @@ fn prop_reads_creature_pt(prop: &FilterProp) -> bool {
         | FilterProp::SaddledSource
         | FilterProp::CrewedThisTurn { .. }
         | FilterProp::ConvokedSource
+        | FilterProp::PutOntoBattlefieldWithSource
         | FilterProp::ProtectorMatches { .. }
         | FilterProp::HasHasteOrControlledSinceTurnBegan
         | FilterProp::WithKeyword { .. }

@@ -1,0 +1,7 @@
+{
+  "surfaces": [
+    "full",
+    "wire"
+  ],
+  "reason": "FilterProp gains PutOntoBattlefieldWithSource (CR 607.2c), GameObject.linked_ability_source is now written on tokens, and the resolved-command journal's ResolvedTokenCreationCommand carries an optional linked_ability_source; an older peer cannot decode the new filter variant and would replay a token birth without its link."
+}

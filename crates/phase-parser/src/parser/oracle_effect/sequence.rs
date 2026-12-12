@@ -11915,6 +11915,29 @@ pub(crate) fn parse_token_source_power_toughness_followup(
     parser.parse(lower.as_str()).ok().map(|(_, values)| values)
 }
 
+/// CR 111.3 + CR 604.3a(2) + CR 208.2a: a follow-up that grants the created
+/// token a "power and toughness are each equal to" ability defines the
+/// token's power and toughness by that ability's quantity.
+pub(crate) fn parse_token_granted_pt_cda_followup(text: &str) -> Option<(PtValue, PtValue)> {
+    let lower = text.trim().to_ascii_lowercase();
+    let (_, quantity_text) = all_consuming(delimited(
+        (
+            tag::<_, _, OracleError<'_>>("it has \""),
+            parse_source_possessive,
+            tag("power and toughness are each equal to "),
+        ),
+        take_until(".\""),
+        (tag(".\""), opt(tag("."))),
+    ))
+    .parse(lower.as_str())
+    .ok()?;
+    let quantity = parse_cda_quantity(quantity_text)?;
+    Some((
+        PtValue::Quantity(quantity.clone()),
+        PtValue::Quantity(quantity),
+    ))
+}
+
 fn parse_token_source_power_toughness_clause(
     input: &str,
 ) -> Result<(&str, (PtValue, PtValue)), nom::Err<OracleError<'_>>> {
@@ -19394,6 +19417,117 @@ mod tests {
             *defs[1].effect,
             Effect::unimplemented("created_token_counters_without_token", "put counters on it")
         );
+    }
+
+    /// CR 111.3 + CR 604.3a(2) + CR 208.2a: the granted-CDA follow-up yields the
+    /// quoted ability's quantity as the token's power and toughness, for every
+    /// class sentence as self-reference normalization hands it to the producer.
+    #[test]
+    fn granted_pt_cda_followup_reads_the_cda_quantity() {
+        use crate::parser::oracle_util::GRANTING_SELF_PLACEHOLDER;
+        use crate::types::ability::{CountScope, PlayerScope};
+        use crate::types::player::PlayerCounterKind;
+
+        let both = |qty: QuantityRef| {
+            let quantity = QuantityExpr::Ref { qty };
+            Some((
+                PtValue::Quantity(quantity.clone()),
+                PtValue::Quantity(quantity),
+            ))
+        };
+        // Saproling Burst: the granter's name is the CR 201.5a placeholder.
+        assert_eq!(
+            parse_token_granted_pt_cda_followup(&format!(
+                "It has \"~'s power and toughness are each equal to the number of fade counters on {GRANTING_SELF_PLACEHOLDER}.\""
+            )),
+            both(QuantityRef::CountersOn {
+                scope: ObjectScope::GrantingObject,
+                counter_type: Some(CounterType::Fade),
+            })
+        );
+        // Ajani Goldmane.
+        assert_eq!(
+            parse_token_granted_pt_cda_followup(
+                "It has \"~'s power and toughness are each equal to your life total.\""
+            ),
+            both(QuantityRef::LifeTotal {
+                player: PlayerScope::Controller,
+            })
+        );
+        // Daxos the Returned, normalized and as printed ("This creature's").
+        let experience = both(QuantityRef::PlayerCounter {
+            kind: PlayerCounterKind::Experience,
+            scope: CountScope::Controller,
+        });
+        assert_eq!(
+            parse_token_granted_pt_cda_followup(
+                "It has \"~'s power and toughness are each equal to the number of experience counters you have.\""
+            ),
+            experience
+        );
+        assert_eq!(
+            parse_token_granted_pt_cda_followup(
+                "It has \"This creature's power and toughness are each equal to the number of experience counters you have.\""
+            ),
+            experience
+        );
+    }
+
+    /// CR 604.3a(1) + CR 208.2a: only a granted "power and toughness are each
+    /// equal to" ability on "it" is a granted P/T CDA follow-up. Each rejection
+    /// is paired with an accepted sentence so it cannot pass vacuously.
+    #[test]
+    fn granted_pt_cda_followup_rejects_non_cda_and_unreached_subjects() {
+        use crate::types::ability::PlayerScope;
+
+        assert_eq!(
+            parse_token_granted_pt_cda_followup(
+                "It has \"~'s power and toughness are each equal to your life total.\""
+            ),
+            Some((
+                PtValue::Quantity(QuantityExpr::Ref {
+                    qty: QuantityRef::LifeTotal {
+                        player: PlayerScope::Controller,
+                    },
+                }),
+                PtValue::Quantity(QuantityExpr::Ref {
+                    qty: QuantityRef::LifeTotal {
+                        player: PlayerScope::Controller,
+                    },
+                }),
+            )),
+            "positive reach-guard"
+        );
+        // Sound the Call: a granted P/T modification, not a CDA (CR 604.3a(1)).
+        assert_eq!(
+            parse_token_granted_pt_cda_followup(
+                "It has \"This token gets +1/+1 for each card named Sound the Call in each graveyard.\""
+            ),
+            None
+        );
+        // Elephant Resurgence: the "Those creatures have" subject is not reached.
+        assert_eq!(
+            parse_token_granted_pt_cda_followup(
+                "Those creatures have \"This token's power and toughness are each equal to the number of creature cards in its controller's graveyard.\""
+            ),
+            None
+        );
+        // No printed card has this sentence (class A census): it places the
+        // quantity of Elephant Resurgence, the nearest printed card, under the
+        // "It has" subject. The quantity authority declines that quantity, so
+        // the producer declines it too.
+        assert_eq!(
+            parse_token_granted_pt_cda_followup(
+                "It has \"~'s power and toughness are each equal to the number of creature cards in its controller's graveyard.\""
+            ),
+            None
+        );
+        // Broken Visage: a split P/T equality without the CR 208.2a "power and
+        // toughness are each equal to" wording belongs to the source-P/T
+        // producer, not this one.
+        let broken_visage = "Its power is equal to that creature's power and its toughness is equal to that creature's toughness.";
+        assert!(parse_token_source_power_toughness_followup(broken_visage).is_some());
+        assert_eq!(parse_token_granted_pt_cda_followup(broken_visage), None);
     }
 
     #[test]

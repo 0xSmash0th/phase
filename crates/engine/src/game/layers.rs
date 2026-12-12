@@ -36,13 +36,14 @@ use crate::game::speed::{effective_speed, has_max_speed};
 #[cfg(test)]
 use crate::types::ability::AttackRelationReading;
 use crate::types::ability::{
-    filter_grammar_any, player_filter_grammar_any, quantity_expr_uses_recipient, AbilityCost,
-    AbilityDefinition, AbilityKind, ActivationRestriction, AttachmentKind, AttachmentReferent,
-    AttackedYouScope, BasicLandType, CardTypeSetSource, CastingPermission, ChosenSubtypeKind,
-    CommanderOwnership, ContinuousModification, CopiableValues, DefinitionOrigin, Designation,
-    Duration, Effect, FilterGrammarNode, FilterProp, ManaContribution, ManaProduction,
-    PlayerFilter, PlayerScope, QuantityExpr, QuantityRef, StaticCondition, StaticDefinition,
-    TargetFilter, TriggerGrantProducerKey, TriggerProducerOrigin, TypedFilter,
+    filter_grammar_any, player_filter_grammar_any, quantity_expr_uses_recipient,
+    quantity_ref_grammar_any, AbilityCost, AbilityDefinition, AbilityKind, ActivationRestriction,
+    AttachmentKind, AttachmentReferent, AttackedYouScope, BasicLandType, CardTypeSetSource,
+    CastingPermission, ChosenSubtypeKind, CommanderOwnership, ContinuousModification,
+    CopiableValues, DefinitionOrigin, Designation, Duration, Effect, FilterGrammarNode, FilterProp,
+    ManaContribution, ManaProduction, PlayerFilter, PlayerScope, QuantityExpr, QuantityRef,
+    StaticCondition, StaticDefinition, TargetFilter, TriggerGrantProducerKey,
+    TriggerProducerOrigin, TypedFilter,
 };
 use crate::types::ability_visit::{
     each_granter_symbol, granter_symbols_mut, names_unbound_granter, own_fields_name_granter,
@@ -5246,8 +5247,9 @@ pub(crate) fn any_active_static_reads_top_of_library(state: &GameState) -> bool 
 /// escalating for. Third-dimension parameterization (monarch joins
 /// top-of-library and life — the recorded trigger below, now fulfilled): one
 /// guarded entry point (`mark_layers_full_if_dimension_read_live`), one
-/// granularity (Full), per-dimension live-reader predicates. A FOURTH
-/// dimension extends this enum — never a fourth bespoke guard.
+/// granularity (Full), per-dimension live-reader predicates. Player counters
+/// (CR 122.1) are the fourth. A further dimension extends this enum, never a
+/// bespoke guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LayerInvalidationDimension {
     /// CR 401.5: library-top readers (`TopOfLibraryMatches` statics).
@@ -5257,6 +5259,11 @@ pub(crate) enum LayerInvalidationDimension {
     /// CR 725.5: monarch-designation readers (designation-anchored
     /// modifications + `IsMonarch` / `NoMonarch` gates).
     Monarch,
+    /// CR 122.1: player-counter readers (`PlayerCounter` /
+    /// `TargetControllerCounter` quantities, poison gates). Escalated by the
+    /// single writer of a player counter, the `Counter` arm of
+    /// `GameState::apply_resolved_player_edit`.
+    PlayerCounters,
 }
 
 /// CR 611.3a: single authority for guarded layer escalation. Forces a FULL
@@ -5273,6 +5280,9 @@ pub(crate) fn mark_layers_full_if_dimension_read_live(
         LayerInvalidationDimension::TopOfLibrary => any_active_static_reads_top_of_library(state),
         LayerInvalidationDimension::LifeTotal => any_active_static_reads_life_total(state),
         LayerInvalidationDimension::Monarch => any_active_static_reads_monarch(state),
+        LayerInvalidationDimension::PlayerCounters => {
+            any_active_static_reads_player_counters(state)
+        }
     };
     if live {
         mark_layers_full(state);
@@ -5632,6 +5642,7 @@ fn filter_prop_reads_life(prop: &FilterProp) -> bool {
         | FilterProp::SaddledSource
         | FilterProp::CrewedThisTurn { .. }
         | FilterProp::ConvokedSource
+        | FilterProp::PutOntoBattlefieldWithSource
         | FilterProp::ProtectorMatches { .. }
         | FilterProp::HasHasteOrControlledSinceTurnBegan
         | FilterProp::WithKeyword { .. }
@@ -6100,6 +6111,382 @@ fn any_active_static_reads_monarch(state: &GameState) -> bool {
                 )
             })
     })
+}
+
+// ===========================================================================
+// CR 122.1 + CR 611.3a: Player-counter-reading continuous-static classifier
+// family (the fourth `LayerInvalidationDimension`).
+//
+// A counter on a player (CR 122.1: poison, experience, rad, ticket) is player
+// state that a printed static can read live: Kalemne, Disciple of Iroas and
+// Kelsien, the Plague ("gets +1/+1 for each experience counter you have"),
+// Mycosynth Fiend and Vishgraz, the Doomhive ("for each poison counter your
+// opponents have"), and a created token's characteristic-defining ability
+// (Daxos the Returned's Spirit). Every write lands in one place, the `Counter`
+// arm of `GameState::apply_resolved_player_edit`, which consults this family
+// through `mark_layers_full_if_dimension_read_live`.
+//
+// Structural twin of the zone family (`target_filter_reads_zone` /
+// `filter_node_reads_zone` / `quantity_ref_reads_zone`): the shared filter
+// grammar walker (`filter_grammar_any` and its player / quantity entries) owns
+// the target -> property -> player -> quantity topology, and this family names
+// only the nodes and leaves that read a player counter.
+//
+// Correctness doctrine (`StaticSourceIndex`): over-include, never
+// under-include; output byte-identical.
+// ===========================================================================
+
+/// CR 122.1: Does a `QuantityExpr` read a counter on a player? Exhaustive, no
+/// wildcard.
+fn quantity_expr_reads_player_counters(expr: &QuantityExpr) -> bool {
+    match expr {
+        QuantityExpr::Fixed { .. } => false,
+        QuantityExpr::Ref { qty } => quantity_ref_reads_player_counters(qty),
+        QuantityExpr::DivideRounded { inner, .. }
+        | QuantityExpr::Offset { inner, .. }
+        | QuantityExpr::ClampMin { inner, .. }
+        | QuantityExpr::Multiply { inner, .. } => quantity_expr_reads_player_counters(inner),
+        QuantityExpr::Sum { exprs } | QuantityExpr::Max { exprs } => {
+            exprs.iter().any(quantity_expr_reads_player_counters)
+        }
+        QuantityExpr::UpTo { max } => quantity_expr_reads_player_counters(max),
+        QuantityExpr::Power { exponent, .. } => quantity_expr_reads_player_counters(exponent),
+        QuantityExpr::Difference { left, right } => {
+            quantity_expr_reads_player_counters(left) || quantity_expr_reads_player_counters(right)
+        }
+    }
+}
+
+/// CR 122.1: Leaf classification for `quantity_expr_reads_player_counters`.
+/// The two counter-on-a-player reads are the direct leaves; every other
+/// reference routes its nested filter grammar through
+/// `quantity_ref_grammar_any`, the authority for which references carry a
+/// counted population or player filter. EXHAUSTIVE and wildcard-free, so a
+/// future player-counter reference must be classified here.
+fn quantity_ref_reads_player_counters(qty: &QuantityRef) -> bool {
+    match qty {
+        // CR 122.1: the count of one kind of counter on a player (CR 122.1f
+        // poison, experience, rad, ticket), per `CountScope` or for the
+        // target's controller.
+        QuantityRef::PlayerCounter { .. } | QuantityRef::TargetControllerCounter { .. } => true,
+        // CR 107.14 + CR 122.1: an energy counter is a counter on a player,
+        // but the engine stores it outside `PlayerCounterKind` and writes it
+        // through the `Energy` arm, which this dimension does not guard: no
+        // printed static reads a player's energy, and this per-turn tally is
+        // read only by a cost reduction (Blaster Hulk) and an activation
+        // restriction (Izzet Generatorium).
+        QuantityRef::EnergyPaidOrLostThisTurn => false,
+        QuantityRef::HandSize { .. }
+        | QuantityRef::LifeTotal { .. }
+        | QuantityRef::GraveyardSize { .. }
+        | QuantityRef::LifeAboveStarting
+        | QuantityRef::StartingLifeTotal { .. }
+        | QuantityRef::StartingDeckSize { .. }
+        | QuantityRef::TriggeringDiscoverValue
+        | QuantityRef::TriggeringScryLookCount
+        | QuantityRef::TriggeringScryBottomCount
+        | QuantityRef::ObjectCount { .. }
+        | QuantityRef::ObjectCountDistinct { .. }
+        | QuantityRef::ObjectCountBySharedQuality { .. }
+        | QuantityRef::PlayerCount { .. }
+        | QuantityRef::CountersOn { .. }
+        | QuantityRef::CountersOnObjects { .. }
+        | QuantityRef::Variable { .. }
+        | QuantityRef::Power { .. }
+        | QuantityRef::BasePower { .. }
+        | QuantityRef::Intensity { .. }
+        | QuantityRef::Toughness { .. }
+        | QuantityRef::ObjectManaValue { .. }
+        | QuantityRef::TargetObjectManaValue { .. }
+        | QuantityRef::ObjectColorCount { .. }
+        | QuantityRef::ObjectNameWordCount { .. }
+        | QuantityRef::NameStickerLetterCount { .. }
+        | QuantityRef::ObjectTypelineComponentCount { .. }
+        | QuantityRef::ManaSymbolsInManaCost { .. }
+        | QuantityRef::SelfManaValue
+        | QuantityRef::PropertyAggregate(..)
+        | QuantityRef::ControlledByEachPlayer { .. }
+        | QuantityRef::TargetZoneCardCount { .. }
+        | QuantityRef::Devotion { .. }
+        | QuantityRef::DistinctCardTypes { .. }
+        | QuantityRef::SharedCardTypes { .. }
+        | QuantityRef::DistinctSubtypes { .. }
+        | QuantityRef::CardsExiledBySource { .. }
+        | QuantityRef::DeployedBossCount
+        | QuantityRef::ExiledCardPower { .. }
+        | QuantityRef::ZoneCardCount { .. }
+        | QuantityRef::BasicLandTypeCount { .. }
+        | QuantityRef::TrackedSetSize
+        | QuantityRef::FilteredTrackedSetSize { .. }
+        | QuantityRef::ExiledFromHandThisResolution
+        | QuantityRef::PreviousEffectAmount { .. }
+        | QuantityRef::PreviousEffectCount
+        | QuantityRef::LifeLost { .. }
+        | QuantityRef::PartySize { .. }
+        | QuantityRef::UnspentMana { .. }
+        | QuantityRef::Speed { .. }
+        | QuantityRef::EventContextAmount
+        | QuantityRef::EventContextPlayerCount { .. }
+        | QuantityRef::AttachmentsOnLeavingObject { .. }
+        | QuantityRef::EventContextSourceCostX
+        | QuantityRef::EventContextSourceModesChosen
+        | QuantityRef::SpellsCast { .. }
+        | QuantityRef::SpellsCastBeforeTriggeringSpell { .. }
+        | QuantityRef::EnteredThisTurn { .. }
+        | QuantityRef::SacrificedThisTurn { .. }
+        | QuantityRef::CrimesCommittedThisTurn
+        | QuantityRef::RingTemptCount
+        | QuantityRef::BendTypesThisTurn
+        | QuantityRef::LifeGainedThisTurn { .. }
+        | QuantityRef::CardsDrawnThisTurn { .. }
+        | QuantityRef::CardsDrawnLastTurn { .. }
+        | QuantityRef::OpponentSpellsCastSinceLastTurn { .. }
+        | QuantityRef::BattlefieldEntriesThisTurn { .. }
+        | QuantityRef::LandsPlayedThisTurn { .. }
+        | QuantityRef::TurnsTaken
+        | QuantityRef::ZoneChangeCountThisTurn { .. }
+        | QuantityRef::ZoneChangeAggregateThisTurn { .. }
+        | QuantityRef::DamageDealtThisTurn { .. }
+        | QuantityRef::NotedNumber
+        | QuantityRef::ChosenNumber
+        | QuantityRef::PlayerChosenNumber { .. }
+        | QuantityRef::AttackedThisTurn { .. }
+        | QuantityRef::DescendedThisTurn
+        | QuantityRef::LoyaltyAbilitiesActivatedThisTurn { .. }
+        | QuantityRef::SpellsCastThisGame { .. }
+        | QuantityRef::CardsCycled { .. }
+        | QuantityRef::CounterAddedThisTurn { .. }
+        | QuantityRef::CardsDiscardedThisTurn { .. }
+        | QuantityRef::TokensCreatedThisTurn { .. }
+        | QuantityRef::PlayerActionsThisTurn { .. }
+        | QuantityRef::DungeonsCompleted
+        | QuantityRef::CostXPaid
+        | QuantityRef::KickerCount
+        | QuantityRef::AdditionalCostPaymentCount
+        | QuantityRef::AdditionalCostPaymentCountFor { .. }
+        | QuantityRef::ConvokedCreatureCount
+        | QuantityRef::TimesCostPaidThisResolution
+        | QuantityRef::ManaSpentToCast { .. }
+        | QuantityRef::ColorsInCommandersColorIdentity
+        | QuantityRef::CommanderCastFromCommandZoneCount
+        | QuantityRef::CommanderManaValue { .. }
+        | QuantityRef::DistinctColorsAmong { .. }
+        | QuantityRef::DistinctCounterKindsAmong { .. }
+        | QuantityRef::VoteCount { .. } => {
+            quantity_ref_grammar_any(qty, &filter_node_reads_player_counters)
+        }
+    }
+}
+
+/// CR 122.1 + CR 611.3a: Does a `TargetFilter` read a counter on a player
+/// through a quantity threshold anywhere in its grammar?
+fn target_filter_reads_player_counters(filter: &TargetFilter) -> bool {
+    filter_grammar_any(filter, &filter_node_reads_player_counters)
+}
+
+/// The player-counter visitor for the shared filter grammar walker: the nodes
+/// that carry a quantity operand route it; the walker reaches every nested
+/// filter itself.
+fn filter_node_reads_player_counters(node: FilterGrammarNode<'_>) -> bool {
+    match node {
+        FilterGrammarNode::Prop(
+            FilterProp::Counters { count: value, .. }
+            | FilterProp::Cmc { value, .. }
+            | FilterProp::PtComparison { value, .. },
+        ) => quantity_expr_reads_player_counters(value),
+        FilterGrammarNode::Filter(_) | FilterGrammarNode::Prop(_) => false,
+        FilterGrammarNode::Player(player) => match player {
+            PlayerFilter::ControlsCount { count, .. } => quantity_expr_reads_player_counters(count),
+            // "each opponent with three or more poison counters"
+            PlayerFilter::PlayerAttribute { attr, value, .. } => {
+                quantity_ref_reads_player_counters(attr)
+                    || quantity_expr_reads_player_counters(value)
+            }
+            PlayerFilter::OpponentDealtDamage { .. }
+            | PlayerFilter::AllExcept { .. }
+            | PlayerFilter::AnyOf { .. }
+            | PlayerFilter::TrackedSetPossessor { .. }
+            | PlayerFilter::Controller
+            | PlayerFilter::Opponent
+            | PlayerFilter::DefendingPlayer
+            | PlayerFilter::OpponentLostLife
+            | PlayerFilter::OpponentGainedLife
+            | PlayerFilter::HasLostTheGame
+            | PlayerFilter::OpponentAttacked { .. }
+            | PlayerFilter::OpponentAttackingEnchantedPlayer
+            | PlayerFilter::All
+            | PlayerFilter::HighestSpeed
+            | PlayerFilter::ZoneChangedThisWay
+            | PlayerFilter::PerformedActionThisWay { .. }
+            | PlayerFilter::OwnersOfCardsExiledBySource
+            | PlayerFilter::TriggeringPlayer
+            | PlayerFilter::TriggeringSourceController
+            | PlayerFilter::OpponentOtherThanTriggering
+            | PlayerFilter::OpponentOfTriggeringPlayer
+            | PlayerFilter::OpponentOfTriggeringPlayerNotAttacked
+            | PlayerFilter::VotedFor { .. }
+            | PlayerFilter::ParentObjectTargetController
+            | PlayerFilter::ChosenPlayer { .. }
+            | PlayerFilter::ParentObjectTargetOwner
+            | PlayerFilter::TargetPlayer
+            | PlayerFilter::DeclaredPlayers { .. }
+            | PlayerFilter::GrantingObjectCaster => false,
+        },
+    }
+}
+
+/// CR 122.1 + CR 611.3a: Does a static-ability enabling CONDITION read a
+/// counter on a player? Structural mirror of `static_condition_reads_life`
+/// with the two poison leaves flipped to true. EXHAUSTIVE, no wildcard.
+fn static_condition_reads_player_counters(condition: &StaticCondition) -> bool {
+    match condition {
+        // CR 122.1f: "poisoned" (one or more poison counters) and an
+        // opponent's poison-count threshold read poison counters directly.
+        StaticCondition::PlayerIsPoisoned { .. }
+        | StaticCondition::OpponentPoisonAtLeast { .. } => true,
+        // Presence gate: the filter is optional.
+        StaticCondition::IsPresent { filter } => filter
+            .as_ref()
+            .is_some_and(target_filter_reads_player_counters),
+        // Count/threshold gate: either operand may read a player counter.
+        StaticCondition::QuantityComparison { lhs, rhs, .. } => {
+            quantity_expr_reads_player_counters(lhs) || quantity_expr_reads_player_counters(rhs)
+        }
+        StaticCondition::QuantityQuality {
+            quantity,
+            quality: _,
+        } => quantity_expr_reads_player_counters(quantity),
+        // Nested-filter condition surfaces (doc-comment conventions are not
+        // type-enforced, so all are routed).
+        StaticCondition::DefendingPlayerControls { filter }
+        | StaticCondition::SourceMatchesFilter { filter }
+        | StaticCondition::TopOfLibraryMatches { filter }
+        | StaticCondition::RecipientMatchesFilter { filter } => {
+            target_filter_reads_player_counters(filter)
+        }
+        // Recursive combinators.
+        StaticCondition::Not { condition } => static_condition_reads_player_counters(condition),
+        StaticCondition::And { conditions } | StaticCondition::Or { conditions } => conditions
+            .iter()
+            .any(static_condition_reads_player_counters),
+        // Payload-free conditions: none reads a counter on a player.
+        // Enumerated explicitly (no wildcard).
+        StaticCondition::DevotionGE { .. }
+        | StaticCondition::ChosenColorIs { .. }
+        | StaticCondition::ChosenLabelIs { .. }
+        | StaticCondition::HasMaxSpeed
+        | StaticCondition::SpeedGE { .. }
+        | StaticCondition::DayNightIs { .. }
+        | StaticCondition::HasCounters { .. }
+        | StaticCondition::CastVariantPaid { .. }
+        | StaticCondition::RecipientHasCounters { .. }
+        | StaticCondition::ClassLevelGE { .. }
+        | StaticCondition::SourceAttackingAlone
+        | StaticCondition::SourceIsAttacking
+        | StaticCondition::SourceIsBlocking
+        | StaticCondition::SourceIsBlocked
+        | StaticCondition::IsMonarch { .. }
+        | StaticCondition::IsDefendingPlayer { .. }
+        | StaticCondition::HasBoon { .. }
+        | StaticCondition::IsInitiative
+        | StaticCondition::NoMonarch
+        | StaticCondition::HasCityBlessing
+        | StaticCondition::HasEnduringStory
+        | StaticCondition::CompletedADungeon
+        | StaticCondition::WasStartingPlayer { .. }
+        | StaticCondition::PlayerAttackedPlayer { .. }
+        | StaticCondition::SpellCastWithVariantThisTurn { .. }
+        | StaticCondition::AnyPlayerAttackedYouLastTurn { .. }
+        | StaticCondition::UnlessPay { .. }
+        | StaticCondition::Unrecognized { .. }
+        | StaticCondition::DuringYourTurn
+        | StaticCondition::DuringOpponentsTurn
+        | StaticCondition::SharesColorWithMostCommonColorAmongPermanents
+        | StaticCondition::SourceEnteredThisTurn
+        | StaticCondition::SourceHasDealtDamage { .. }
+        | StaticCondition::SourceExertedThisTurn
+        | StaticCondition::WasCast { .. }
+        | StaticCondition::IsRingBearer
+        | StaticCondition::RingLevelAtLeast { .. }
+        | StaticCondition::ControlsCommander { .. }
+        | StaticCondition::SourceIsTapped
+        | StaticCondition::IsTapped { .. }
+        | StaticCondition::SourceIsFaceUp
+        | StaticCondition::SourceIsSaddled
+        | StaticCondition::SourceControllerEquals { .. }
+        | StaticCondition::SourceIsEquipped
+        | StaticCondition::SourceIsEnchanted
+        | StaticCondition::SourceIsMonstrous
+        | StaticCondition::SourceIsHarnessed
+        | StaticCondition::SourceAttachedToCreature
+        | StaticCondition::RecipientAttackingOwnerTarget { .. }
+        | StaticCondition::SourceIsPaired
+        | StaticCondition::SourceInZone { .. }
+        | StaticCondition::EnchantedIsFaceDown
+        | StaticCondition::AdditionalCostPaid
+        | StaticCondition::CastingAsVariant { .. }
+        | StaticCondition::FirstCombatPhaseOfTurn
+        | StaticCondition::None => false,
+    }
+}
+
+/// CR 611.3a + CR 613.1: Does a CONTINUOUS static definition read a counter on
+/// a player through its recipient filter, enabling condition, or a dynamic
+/// modification quantity (CR 613.4a layer 7a CDA, CR 613.4c layer 7c)? Mirrors
+/// `static_definition_reads_life_total`.
+fn static_definition_reads_player_counters(def: &StaticDefinition) -> bool {
+    def.mode == StaticMode::Continuous
+        && (def
+            .affected
+            .as_ref()
+            .is_some_and(target_filter_reads_player_counters)
+            || def
+                .condition
+                .as_ref()
+                .is_some_and(static_condition_reads_player_counters)
+            || def.modifications.iter().any(|modification| {
+                continuous_modification_dynamic_quantity(modification)
+                    .is_some_and(quantity_expr_reads_player_counters)
+            }))
+}
+
+/// CR 611.3a: Is any functioning continuous static dependent on a counter on a
+/// player? Scans live static sources (including currently-false gates: a
+/// counter change may be exactly what flips one), statics only, in the shape
+/// of `any_active_static_reads_life_total`.
+///
+/// What it leaves unread: a resolution-created effect fixes the player-counter
+/// quantity it applies when it is applied (CR 608.2h, CR 611.2d;
+/// `snapshot_transient_modifications`), so Azlask, the Swelling Scourge's
+/// "Creatures you control get +X/+X until end of turn, where X is the number
+/// of experience counters you have." stores a fixed +X/+X and the transient
+/// store holds no live player-counter quantity. A static ability that such an
+/// effect grants is not locked in (CR 611.3a): it is installed on its
+/// recipient in layer 6 (CR 613.1f), and this scan visits that recipient only
+/// when the recipient is a static-effect source by its own abilities or no
+/// other source is on the battlefield. The one printed card that grants such
+/// an ability, The Goblin Sparring Grounds ("Until end of turn, The Goblin
+/// Sparring Grounds becomes a Goblin creature in addition to its other types
+/// and gains "This creature's power and toughness are each equal to the number
+/// of experience counters you have.""), is therefore not read reliably here.
+///
+/// NOT indexed into `StaticSourceIndex` bits, for the reason the life and
+/// monarch predicates give.
+fn any_active_static_reads_player_counters(state: &GameState) -> bool {
+    let mut found = false;
+    for_each_static_effect_source(state, |_state, obj| {
+        if found {
+            return;
+        }
+        if obj
+            .static_definitions
+            .iter_all()
+            .any(static_definition_reads_player_counters)
+        {
+            found = true;
+        }
+    });
+    found
 }
 
 /// CR 400.7 + CR 611.3a: Query zone-sensitive static dependencies on both sides
@@ -31087,6 +31474,202 @@ mod tests {
         );
         let turn_gate = StaticDefinition::continuous().condition(C::DuringYourTurn);
         assert!(!static_definition_reads_monarch(&turn_gate));
+    }
+
+    // -- CR 122.1 + CR 611.3a player-counter invalidation guard --
+
+    use crate::types::player::PlayerCounterKind;
+
+    fn player_counter_quantity(kind: PlayerCounterKind, scope: CountScope) -> QuantityExpr {
+        QuantityExpr::Ref {
+            qty: QuantityRef::PlayerCounter { kind, scope },
+        }
+    }
+
+    /// Kalemne-shaped static: "gets +1/+1 for each experience counter you have".
+    fn experience_anthem() -> StaticDefinition {
+        let value = player_counter_quantity(PlayerCounterKind::Experience, CountScope::Controller);
+        StaticDefinition::continuous()
+            .affected(TargetFilter::SelfRef)
+            .modifications(vec![
+                ContinuousModification::AddDynamicPower {
+                    value: value.clone(),
+                },
+                ContinuousModification::AddDynamicToughness { value },
+            ])
+    }
+
+    fn assert_player_counter_guard(state: &mut GameState, expected_full: bool) {
+        evaluate_layers(state);
+        state.layers_dirty = LayersDirty::Clean;
+        mark_layers_full_if_dimension_read_live(state, LayerInvalidationDimension::PlayerCounters);
+        assert_eq!(
+            matches!(state.layers_dirty, LayersDirty::Full),
+            expected_full,
+            "player-counter guard escalation"
+        );
+    }
+
+    /// Classifier matrix, revert-failing per arm. Reads, each with a printed
+    /// card: the `PlayerCounter` leaf in a modification (Kalemne, Disciple of
+    /// Iroas), `PlayerIsPoisoned` (Viridian Betrayers) and
+    /// `OpponentPoisonAtLeast` (Apostle of Invasion). Reads, as shapes no
+    /// printed layer static has (kept because the exhaustive walk must route
+    /// them): the `TargetControllerCounter` leaf (nearest: Anoint with
+    /// Affliction, a spell), a `QuantityComparison` over rad (nearest:
+    /// Mariposa Military Base, a cost reduction), `Not`, and a recipient filter
+    /// through a player attribute (nearest: Feed the Infection, a spell). Does
+    /// not read: a life quantity (Serra Avatar), `EnergyPaidOrLostThisTurn`
+    /// (Blaster Hulk's cost reduction), `HasCounters` and `HasMaxSpeed`.
+    #[test]
+    fn player_counter_reader_classifier_matrix() {
+        use StaticCondition as C;
+        assert!(static_definition_reads_player_counters(&experience_anthem()));
+        let target_controller = StaticDefinition::continuous().modifications(vec![
+            ContinuousModification::AddDynamicPower {
+                value: QuantityExpr::Ref {
+                    qty: QuantityRef::TargetControllerCounter {
+                        kind: PlayerCounterKind::Poison,
+                    },
+                },
+            },
+        ]);
+        assert!(static_definition_reads_player_counters(&target_controller));
+        for condition in [
+            C::PlayerIsPoisoned {
+                player: PlayerScope::ScopedPlayer,
+            },
+            C::OpponentPoisonAtLeast { count: 3 },
+            C::QuantityComparison {
+                lhs: player_counter_quantity(PlayerCounterKind::Rad, CountScope::Controller),
+                comparator: Comparator::GE,
+                rhs: QuantityExpr::Fixed { value: 1 },
+            },
+            C::Not {
+                condition: Box::new(C::PlayerIsPoisoned {
+                    player: PlayerScope::Controller,
+                }),
+            },
+        ] {
+            let def = StaticDefinition::continuous().condition(condition);
+            assert!(
+                static_definition_reads_player_counters(&def),
+                "a player-counter condition surface must read"
+            );
+        }
+        let poisoned_controller = StaticDefinition::continuous().affected(TargetFilter::Typed(
+            TypedFilter::creature().properties(vec![FilterProp::ControllerMatches {
+                player: Box::new(PlayerFilter::PlayerAttribute {
+                    relation: PlayerRelation::Opponent,
+                    attr: Box::new(QuantityRef::PlayerCounter {
+                        kind: PlayerCounterKind::Poison,
+                        scope: CountScope::Controller,
+                    }),
+                    comparator: Comparator::GE,
+                    value: Box::new(QuantityExpr::Fixed { value: 3 }),
+                }),
+            }]),
+        ));
+        assert!(
+            static_definition_reads_player_counters(&poisoned_controller),
+            "a recipient filter reached through a player attribute must read"
+        );
+
+        let life = StaticDefinition::continuous().modifications(vec![
+            ContinuousModification::AddDynamicPower {
+                value: QuantityExpr::Ref {
+                    qty: QuantityRef::LifeTotal {
+                        player: PlayerScope::Controller,
+                    },
+                },
+            },
+        ]);
+        assert!(!static_definition_reads_player_counters(&life));
+        let energy = StaticDefinition::continuous().modifications(vec![
+            ContinuousModification::AddDynamicPower {
+                value: QuantityExpr::Ref {
+                    qty: QuantityRef::EnergyPaidOrLostThisTurn,
+                },
+            },
+        ]);
+        assert!(
+            !static_definition_reads_player_counters(&energy),
+            "CR 107.14 + CR 122.1: energy is stored outside PlayerCounterKind and is not guarded"
+        );
+        let object_counters = StaticDefinition::continuous().condition(C::HasCounters {
+            counters: CounterMatch::Any,
+            minimum: 1,
+            maximum: None,
+        });
+        assert!(!static_definition_reads_player_counters(&object_counters));
+        let speed = StaticDefinition::continuous().condition(C::HasMaxSpeed);
+        assert!(!static_definition_reads_player_counters(&speed));
+    }
+
+    /// Reach guard and negative control: a live experience reader escalates;
+    /// a board whose only static reads life stays Clean.
+    #[test]
+    fn player_counter_guard_escalates_only_with_a_live_reader() {
+        let mut state = setup();
+        make_life_static_source(&mut state, "Kalemne-ish", P0, experience_anthem());
+        assert_player_counter_guard(&mut state, true);
+
+        let mut state = setup();
+        make_life_static_source(
+            &mut state,
+            "Serra Avatar-ish",
+            P0,
+            life_total_cda(PlayerScope::Controller),
+        );
+        assert_player_counter_guard(&mut state, false);
+    }
+
+    /// The single writer escalates, and so does the journal replay of the same
+    /// command; an energy edit takes the unguarded `Energy` arm.
+    #[test]
+    fn player_counter_edit_and_its_replay_escalate_through_the_writer() {
+        use crate::types::resolved_commands::{ResolvedPlayerEdit, ResolvedRulesCommand};
+
+        let mut state = setup();
+        let kalemne = make_life_static_source(&mut state, "Kalemne-ish", P0, experience_anthem());
+        evaluate_layers(&mut state);
+        assert_eq!(state.objects[&kalemne].power, Some(1));
+        state.layers_dirty = LayersDirty::Clean;
+        let pre_state = state.clone();
+
+        state
+            .resolve_and_apply_player_edit(
+                P0,
+                ResolvedPlayerEdit::Counter {
+                    kind: PlayerCounterKind::Experience,
+                    delta: 2,
+                },
+            )
+            .expect("the edit applies");
+        assert!(matches!(state.layers_dirty, LayersDirty::Full));
+        flush_layers(&mut state);
+        assert_eq!(state.objects[&kalemne].power, Some(3));
+
+        let command = state
+            .resolved_rules_journal
+            .entries()
+            .iter()
+            .find_map(|entry| match &entry.command {
+                Some(ResolvedRulesCommand::PlayerEdit(command)) => Some(command.clone()),
+                _ => None,
+            })
+            .expect("the edit is journaled");
+        let mut replay = pre_state.clone();
+        replay
+            .apply_resolved_player_edit(&command)
+            .expect("the recorded command replays");
+        assert!(matches!(replay.layers_dirty, LayersDirty::Full));
+
+        let mut energy = pre_state;
+        energy
+            .resolve_and_apply_player_edit(P0, ResolvedPlayerEdit::Energy { delta: 1 })
+            .expect("the energy edit applies");
+        assert!(matches!(energy.layers_dirty, LayersDirty::Clean));
     }
 
     /// CR 611.3a + CR 725.5 (Matt M3): a live TRANSIENT

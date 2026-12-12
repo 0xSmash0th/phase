@@ -9730,8 +9730,23 @@ fn token_source_pt_followup_can_apply_to_chunk(text: &str) -> bool {
     let consumed = tp.original.len() - after_create_original.len();
     let after_create = TextPair::new(after_create_original, &tp.lower[consumed..]);
     split_create_token_sequence(after_create).is_none()
-        && !split_choice_list_items(after_create.original.trim().trim_end_matches('.'))
-            .is_some_and(|items| items.len() >= 2)
+        && !is_create_token_choice_list(after_create.lower.trim().trim_end_matches('.'))
+}
+
+/// CR 608.2c (read the whole text and apply the rules of English): a creating
+/// clause offers a choice among tokens when its choice-list split has two or
+/// more items and every item after the first opens its own token noun phrase
+/// ("a Food token or a Treasure token", Tireless Provisioner); a color list
+/// ("a white and black Spirit ...", Daxos the Returned) describes one token.
+/// Conjunctive sequences are not decided here: `split_create_token_sequence`
+/// rejects them first (Mascot Exhibition).
+fn is_create_token_choice_list(lower: &str) -> bool {
+    split_choice_list_items(lower).is_some_and(|items| {
+        items.len() >= 2
+            && items[1..]
+                .iter()
+                .all(|item| parse_token_noun_start(item).is_ok())
+    })
 }
 
 /// Split a conjunctive create-ALL token list into its item slices `(orig, lower)`.
@@ -58043,6 +58058,7 @@ fn parse_effect_chain_ir_body(
             .and_then(|next| {
                 let next_text = strip_leading_sequence_connector(&next.text).trim();
                 sequence::parse_token_source_power_toughness_followup(next_text)
+                    .or_else(|| sequence::parse_token_granted_pt_cda_followup(next_text))
             })
             .map(|(power, toughness)| TokenPtFollowup::PowerToughness { power, toughness });
         let nearest_bare_card_publisher = builder

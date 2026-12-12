@@ -1282,6 +1282,7 @@ fn captured_cast_name_property(prop: &FilterProp) -> bool {
         | FilterProp::SaddledSource
         | FilterProp::CrewedThisTurn { .. }
         | FilterProp::ConvokedSource
+        | FilterProp::PutOntoBattlefieldWithSource
         | FilterProp::ProtectorMatches { .. }
         | FilterProp::HasHasteOrControlledSinceTurnBegan
         | FilterProp::WithKeyword { .. }
@@ -16622,6 +16623,7 @@ impl<'a> SpellCostView<'a> {
                 | FilterProp::SaddledSource
                 | FilterProp::CrewedThisTurn { .. }
                 | FilterProp::ConvokedSource
+                | FilterProp::PutOntoBattlefieldWithSource
                 | FilterProp::ProtectorMatches { .. }
                 | FilterProp::HasHasteOrControlledSinceTurnBegan
                 | FilterProp::WithKeyword { .. }
@@ -39254,6 +39256,7 @@ fn filter_prop_reads_chosen_target(prop: &FilterProp, read: TargetRead) -> bool 
         | FilterProp::SaddledSource
         | FilterProp::CrewedThisTurn { .. }
         | FilterProp::ConvokedSource
+        | FilterProp::PutOntoBattlefieldWithSource
         | FilterProp::HasHasteOrControlledSinceTurnBegan
         | FilterProp::WithKeyword { .. }
         | FilterProp::HasKeywordKind { .. }

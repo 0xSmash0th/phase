@@ -80681,6 +80681,7 @@ fn prop_has_chosen_color(p: &FilterProp) -> bool {
         | FilterProp::SaddledSource
         | FilterProp::CrewedThisTurn { .. }
         | FilterProp::ConvokedSource
+        | FilterProp::PutOntoBattlefieldWithSource
         | FilterProp::ProtectorMatches { .. }
         | FilterProp::HasHasteOrControlledSinceTurnBegan
         | FilterProp::WithKeyword { .. }
@@ -119781,4 +119782,655 @@ fn chosen_player_mana_victory_chimes_uses_valleymaker_binding() {
         assert!(extract_target_filter_from_effect(&mana.effect).is_none());
         assert!(crate::types::ability::is_mana_ability(ability));
     }
+}
+
+const SAPROLING_BURST_ORACLE: &str = "Fading 7 (This enchantment enters with seven fade counters on it. At the beginning of your upkeep, remove a fade counter from it. If you can't, sacrifice it.)\nRemove a fade counter from this enchantment: Create a green Saproling creature token. It has \"This token's power and toughness are each equal to the number of fade counters on Saproling Burst.\"\nWhen this enchantment leaves the battlefield, destroy all tokens created with this enchantment. They can't be regenerated.";
+const AJANI_GOLDMANE_ORACLE: &str = "[+1]: You gain 2 life.\n[\u{2212}1]: Put a +1/+1 counter on each creature you control. Those creatures gain vigilance until end of turn.\n[\u{2212}6]: Create a white Avatar creature token. It has \"This token's power and toughness are each equal to your life total.\"";
+const DAXOS_THE_RETURNED_ORACLE: &str = "Whenever you cast an enchantment spell, you get an experience counter.\n{1}{W}{B}: Create a white and black Spirit enchantment creature token. It has \"This creature's power and toughness are each equal to the number of experience counters you have.\"";
+
+/// Every `Effect::Unimplemented` node anywhere in `value`, at any depth
+/// (sub-abilities, token statics, granted bodies).
+fn serialized_unimplemented_count<T: serde::Serialize>(value: &T) -> usize {
+    serde_json::to_string(value)
+        .expect("parsed abilities serialize")
+        .matches("\"Unimplemented\"")
+        .count()
+}
+
+/// CR 111.3 + CR 604.3a(2) + CR 208.2a: the created token's power and
+/// toughness, and its own characteristic-defining static, all read `qty`; no
+/// self-grant wrapper remains in the token's statics.
+fn assert_token_carries_pt_cda(token: &Effect, qty: QuantityRef) {
+    let Effect::Token {
+        power,
+        toughness,
+        static_abilities,
+        ..
+    } = token
+    else {
+        panic!("expected a token, got {token:?}");
+    };
+    let quantity = QuantityExpr::Ref { qty };
+    assert_eq!(power, &PtValue::Quantity(quantity.clone()));
+    assert_eq!(toughness, &PtValue::Quantity(quantity.clone()));
+    let [cda] = static_abilities.as_slice() else {
+        panic!("expected exactly the token's own CDA, got {static_abilities:?}");
+    };
+    assert!(cda.characteristic_defining, "{cda:?}");
+    assert!(cda.condition.is_none(), "{cda:?}");
+    assert_eq!(cda.affected, Some(TargetFilter::SelfRef));
+    assert_eq!(
+        cda.modifications,
+        vec![
+            ContinuousModification::SetDynamicPower {
+                value: quantity.clone(),
+            },
+            ContinuousModification::SetDynamicToughness { value: quantity },
+        ]
+    );
+}
+
+/// CR 111.3 + CR 604.3a(2) + CR 208.2a + CR 201.5a: Saproling Burst's
+/// activation creates a green Saproling whose power and toughness are its own
+/// CDA reading the fade counters on the Burst that granted it.
+#[test]
+fn saproling_burst_activation_creates_a_token_carrying_its_fade_cda() {
+    let parsed = parse_oracle_text(
+        SAPROLING_BURST_ORACLE,
+        "Saproling Burst",
+        &boon_strings(&["fading"]),
+        &boon_strings(&["Enchantment"]),
+        &[],
+    );
+    let activated = parsed
+        .abilities
+        .iter()
+        .find(|a| matches!(a.cost, Some(AbilityCost::RemoveCounter { .. })))
+        .expect("the fade-counter ability");
+    // Reach guard: the creating clause lowered instead of `unparsed_verb_arguments`.
+    assert_eq!(
+        serialized_unimplemented_count(activated),
+        0,
+        "{activated:#?}"
+    );
+    let Effect::Token {
+        name,
+        colors,
+        types,
+        ..
+    } = activated.effect.as_ref()
+    else {
+        panic!("expected a token, got {:?}", activated.effect);
+    };
+    assert_eq!(name, "Saproling");
+    assert_eq!(colors, &vec![ManaColor::Green]);
+    assert_eq!(types, &boon_strings(&["Creature", "Saproling"]));
+    assert_token_carries_pt_cda(
+        &activated.effect,
+        QuantityRef::CountersOn {
+            scope: ObjectScope::GrantingObject,
+            counter_type: Some(CounterType::Fade),
+        },
+    );
+    assert!(activated.sub_ability.is_none(), "{activated:#?}");
+}
+
+/// CR 111.3 + CR 604.3a(2) + CR 109.5: Ajani Goldmane's -6 creates a white
+/// Avatar whose own CDA reads its controller's life total.
+#[test]
+fn ajani_goldmane_avatar_carries_its_life_total_cda() {
+    let parsed = parse_oracle_text(
+        AJANI_GOLDMANE_ORACLE,
+        "Ajani Goldmane",
+        &[],
+        &boon_strings(&["Legendary", "Planeswalker"]),
+        &boon_strings(&["Ajani"]),
+    );
+    // Reach guard: every loyalty ability lowers, the other two unchanged.
+    assert_eq!(serialized_unimplemented_count(&parsed), 0, "{parsed:#?}");
+    let loyalty = |amount: i32| {
+        parsed
+            .abilities
+            .iter()
+            .find(|a| a.cost == Some(AbilityCost::Loyalty { amount }))
+            .unwrap_or_else(|| panic!("the {amount} loyalty ability"))
+    };
+    assert!(matches!(
+        loyalty(1).effect.as_ref(),
+        Effect::GainLife { .. }
+    ));
+    assert!(matches!(
+        loyalty(-1).effect.as_ref(),
+        Effect::PutCounterAll { .. }
+    ));
+    let avatar = loyalty(-6);
+    let Effect::Token {
+        name,
+        colors,
+        types,
+        ..
+    } = avatar.effect.as_ref()
+    else {
+        panic!("expected a token, got {:?}", avatar.effect);
+    };
+    assert_eq!(name, "Avatar");
+    assert_eq!(colors, &vec![ManaColor::White]);
+    assert_eq!(types, &boon_strings(&["Creature", "Avatar"]));
+    assert_token_carries_pt_cda(
+        &avatar.effect,
+        QuantityRef::LifeTotal {
+            player: PlayerScope::Controller,
+        },
+    );
+    assert!(avatar.sub_ability.is_none(), "{avatar:#?}");
+}
+
+/// CR 111.3 + CR 604.3a(2) + CR 608.2c: Daxos the Returned's single creating
+/// clause names one token despite its color list, so the follow-up applies and
+/// the Spirit's own CDA reads its controller's experience counters.
+#[test]
+fn daxos_the_returned_spirit_carries_its_experience_cda() {
+    let parsed = parse_oracle_text(
+        DAXOS_THE_RETURNED_ORACLE,
+        "Daxos the Returned",
+        &[],
+        &boon_strings(&["Legendary", "Creature"]),
+        &boon_strings(&["Zombie", "Soldier"]),
+    );
+    // Reach guard: the whole face lowers, the trigger unchanged.
+    assert_eq!(serialized_unimplemented_count(&parsed), 0, "{parsed:#?}");
+    let [trigger] = parsed.triggers.as_slice() else {
+        panic!("expected one trigger, got {:?}", parsed.triggers);
+    };
+    assert!(matches!(
+        trigger.execute.as_deref().map(|e| e.effect.as_ref()),
+        Some(Effect::GivePlayerCounter {
+            counter_kind: PlayerCounterKind::Experience,
+            ..
+        })
+    ));
+    let activated = parsed
+        .abilities
+        .iter()
+        .find(|a| matches!(a.cost, Some(AbilityCost::Mana { .. })))
+        .expect("the {1}{W}{B} ability");
+    let Effect::Token {
+        name,
+        colors,
+        types,
+        ..
+    } = activated.effect.as_ref()
+    else {
+        panic!("expected a token, got {:?}", activated.effect);
+    };
+    assert_eq!(name, "Spirit");
+    assert_eq!(colors, &vec![ManaColor::White, ManaColor::Black]);
+    assert_eq!(types, &boon_strings(&["Enchantment", "Creature", "Spirit"]));
+    assert_token_carries_pt_cda(
+        &activated.effect,
+        QuantityRef::PlayerCounter {
+            kind: PlayerCounterKind::Experience,
+            scope: CountScope::Controller,
+        },
+    );
+    assert!(activated.sub_ability.is_none(), "{activated:#?}");
+}
+
+/// CR 608.2c: a single creating clause with a color list may take a P/T
+/// follow-up; a disjunctive token choice may not. (The multi-token sequence is
+/// pinned by `source_power_toughness_followup_does_not_license_multi_token_sequence`.)
+#[test]
+fn token_pt_followup_gate_admits_color_lists_and_rejects_token_choices() {
+    for clause in [
+        // Daxos the Returned.
+        "Create a white and black Spirit enchantment creature token",
+        // Saproling Burst.
+        "Create a green Saproling creature token",
+    ] {
+        assert!(
+            token_source_pt_followup_can_apply_to_chunk(clause),
+            "{clause}"
+        );
+    }
+    for clause in [
+        // Tireless Provisioner.
+        "create a Food token or a Treasure token",
+        // The Third Doctor.
+        "create your choice of a Clue token, a Food token, or a Treasure token",
+    ] {
+        assert!(
+            !token_source_pt_followup_can_apply_to_chunk(clause),
+            "{clause}"
+        );
+    }
+}
+
+/// CR 111.3: a creating clause the gate newly admits, whose follow-up grants an
+/// activated ability rather than a P/T CDA, keeps the printed 1/1 and gains no
+/// CDA (Deathpact Angel).
+#[test]
+fn deathpact_angel_cleric_keeps_its_printed_size() {
+    let parsed = parse_oracle_text(
+        "Flying\nWhen this creature dies, create a 1/1 white and black Cleric creature token. It has \"{3}{W}{B}{B}, {T}, Sacrifice this token: Return a card named Deathpact Angel from your graveyard to the battlefield.\"",
+        "Deathpact Angel",
+        &boon_strings(&["flying"]),
+        &boon_strings(&["Creature"]),
+        &boon_strings(&["Angel"]),
+    );
+    assert_eq!(serialized_unimplemented_count(&parsed), 0, "{parsed:#?}");
+    let token = parsed
+        .triggers
+        .iter()
+        .filter_map(|t| t.execute.as_deref())
+        .find(|e| matches!(e.effect.as_ref(), Effect::Token { .. }))
+        .expect("the dies trigger creates a token");
+    let Effect::Token {
+        name,
+        colors,
+        power,
+        toughness,
+        static_abilities,
+        ..
+    } = token.effect.as_ref()
+    else {
+        unreachable!("filtered to a token above");
+    };
+    assert_eq!(name, "Cleric");
+    assert_eq!(colors, &vec![ManaColor::White, ManaColor::Black]);
+    assert_eq!(power, &PtValue::Fixed(1));
+    assert_eq!(toughness, &PtValue::Fixed(1));
+    assert!(
+        static_abilities.iter().all(|s| !s.characteristic_defining),
+        "{static_abilities:?}"
+    );
+}
+
+/// CR 604.3a(1) + CR 613.4c: Sound the Call's granted "+1/+1 for each" modifies
+/// power and toughness rather than defining them, so the fold keeps it as the
+/// token's grant wrapper instead of lifting it into a CDA.
+#[test]
+fn sound_the_call_wolf_keeps_its_non_cda_grant() {
+    let parsed = parse_oracle_text(
+        "Create a 1/1 green Wolf creature token. It has \"This token gets +1/+1 for each card named Sound the Call in each graveyard.\"",
+        "Sound the Call",
+        &[],
+        &boon_strings(&["Sorcery"]),
+        &[],
+    );
+    assert_eq!(serialized_unimplemented_count(&parsed), 0, "{parsed:#?}");
+    let spell = parsed.abilities.first().expect("the spell ability");
+    let Effect::Token {
+        name,
+        power,
+        toughness,
+        static_abilities,
+        ..
+    } = spell.effect.as_ref()
+    else {
+        panic!("expected a token, got {:?}", spell.effect);
+    };
+    assert_eq!(name, "Wolf");
+    assert_eq!(power, &PtValue::Fixed(1));
+    assert_eq!(toughness, &PtValue::Fixed(1));
+    let [wrapper] = static_abilities.as_slice() else {
+        panic!("expected one token static, got {static_abilities:?}");
+    };
+    assert_eq!(wrapper.affected, Some(TargetFilter::SelfRef));
+    assert!(!wrapper.characteristic_defining, "{wrapper:?}");
+    assert!(
+        matches!(
+            wrapper.modifications.as_slice(),
+            [ContinuousModification::GrantStaticAbility { definition }]
+                if !definition.characteristic_defining
+        ),
+        "{wrapper:?}"
+    );
+}
+
+const TOMBSTONE_STAIRWELL_ORACLE: &str = "Cumulative upkeep {1}{B} (At the beginning of your upkeep, put an age counter on this permanent, then sacrifice it unless you pay its upkeep cost for each age counter on it.)\nAt the beginning of each upkeep, if this enchantment is on the battlefield, each player creates a 2/2 black Zombie creature token with haste named Tombspawn for each creature card in their graveyard.\nAt the beginning of each end step and when this enchantment leaves the battlefield, destroy all tokens created with this enchantment. They can't be regenerated.";
+const DUAL_NATURE_ORACLE: &str = "Whenever a nontoken creature enters, its controller creates a token that's a copy of that creature.\nWhenever a nontoken creature leaves the battlefield, exile all tokens with the same name as that creature.\nWhen this enchantment leaves the battlefield, exile all tokens created with this enchantment.";
+const TETRAVUS_ORACLE: &str = "Flying\nThis creature enters with three +1/+1 counters on it.\nAt the beginning of your upkeep, you may remove any number of +1/+1 counters from this creature. If you do, create that many 1/1 colorless Tetravite artifact creature tokens. They each have flying and \"This token can't be enchanted.\"\nAt the beginning of your upkeep, you may exile any number of tokens created with this creature. If you do, put that many +1/+1 counters on this creature.";
+const FAERIE_ARTISANS_ORACLE: &str = "Flying\nWhenever a nontoken creature an opponent controls enters, create a token that's a copy of that creature except it's an artifact in addition to its other types. Then exile all other tokens created with this creature.";
+const ARCANE_ARTISAN_ORACLE: &str = "{2}{U}, {T}: Target player draws a card, then exiles a card from their hand. If a creature card is exiled this way, that player creates a token that's a copy of that card.\nWhen this creature leaves the battlefield, exile all tokens created with it at the beginning of the next end step.";
+const FORM_OF_THE_STAX_PLAYER_ORACLE: &str = "At the beginning of your upkeep, create a random token that's a copy of one of the following:\nAven Mindcensor, Drannith Magistrate, Ghostly Prison, Hushbringer, Smokestack, or Thalia, Guardian of Thraben. (There are six of them, so one easy way to select is to roll a D6.)\nWhen Form of the Stax Player leaves the battlefield, sacrifice each token created with it.";
+const STANGG_ECHO_WARRIOR_ORACLE: &str = "Whenever Stangg attacks, create Stangg Twin, a legendary 3/4 red and green Human Warrior creature token. It enters tapped and attacking. For each Aura and Equipment attached to Stangg, create a token that's a copy of it attached to Stangg Twin. Sacrifice all tokens created this way at the beginning of the next end step.";
+
+/// CR 607.2c: the filter "[tokens] created with [this object]" lowers to.
+fn created_with_source_filter(properties: Vec<FilterProp>) -> TargetFilter {
+    TargetFilter::Typed(TypedFilter::default().properties(properties))
+}
+
+/// Every effect of the trigger's execute chain, root first.
+fn trigger_chain_effects(trigger: &crate::types::ability::TriggerDefinition) -> Vec<&Effect> {
+    let mut effects = Vec::new();
+    let mut node = trigger.execute.as_deref();
+    while let Some(definition) = node {
+        effects.push(definition.effect.as_ref());
+        node = definition.sub_ability.as_deref();
+    }
+    effects
+}
+
+/// CR 607.2c + CR 701.19c: Saproling Burst's leaves-the-battlefield trigger
+/// destroys the tokens created with it, and they can't be regenerated.
+#[test]
+fn saproling_burst_leaves_trigger_destroys_the_tokens_created_with_it() {
+    let parsed = parse_oracle_text(
+        SAPROLING_BURST_ORACLE,
+        "Saproling Burst",
+        &boon_strings(&["fading"]),
+        &boon_strings(&["Enchantment"]),
+        &[],
+    );
+    let leaves: Vec<&Effect> = parsed
+        .triggers
+        .iter()
+        .filter(|trigger| trigger.mode == TriggerMode::LeavesBattlefield)
+        .flat_map(trigger_chain_effects)
+        .collect();
+    assert_eq!(
+        leaves,
+        vec![&Effect::DestroyAll {
+            target: created_with_source_filter(vec![
+                FilterProp::Token,
+                FilterProp::PutOntoBattlefieldWithSource,
+            ]),
+            cant_regenerate: true,
+        }],
+        "{parsed:#?}"
+    );
+    // Reach guard: the face's other clauses are unchanged.
+    let activated = parsed
+        .abilities
+        .iter()
+        .find(|a| matches!(a.cost, Some(AbilityCost::RemoveCounter { .. })))
+        .expect("the fade-counter ability");
+    assert!(
+        matches!(activated.effect.as_ref(), Effect::Token { name, .. } if name == "Saproling"),
+        "{activated:#?}"
+    );
+    assert_eq!(serialized_unimplemented_count(&parsed.abilities), 0);
+    assert_eq!(serialized_unimplemented_count(&parsed.triggers), 0);
+}
+
+/// CR 607.2c + CR 701.19c: both of Tombstone Stairwell's destroy triggers (end
+/// step and leaving the battlefield) read the tokens created with it.
+#[test]
+fn tombstone_stairwell_destroy_triggers_read_the_tokens_created_with_it() {
+    use crate::types::phase::Phase;
+
+    let parsed = parse_oracle_text(
+        TOMBSTONE_STAIRWELL_ORACLE,
+        "Tombstone Stairwell",
+        &boon_strings(&["cumulative upkeep"]),
+        &boon_strings(&["Enchantment"]),
+        &[],
+    );
+    let destroy = Effect::DestroyAll {
+        target: created_with_source_filter(vec![
+            FilterProp::Token,
+            FilterProp::PutOntoBattlefieldWithSource,
+        ]),
+        cant_regenerate: true,
+    };
+    let end_step: Vec<&Effect> = parsed
+        .triggers
+        .iter()
+        .filter(|trigger| trigger.mode == TriggerMode::Phase && trigger.phase == Some(Phase::End))
+        .flat_map(trigger_chain_effects)
+        .collect();
+    assert_eq!(end_step, vec![&destroy], "{parsed:#?}");
+    let leaves: Vec<&Effect> = parsed
+        .triggers
+        .iter()
+        .filter(|trigger| trigger.mode == TriggerMode::LeavesBattlefield)
+        .flat_map(trigger_chain_effects)
+        .collect();
+    assert_eq!(leaves, vec![&destroy], "{parsed:#?}");
+    // Reach guard: the upkeep creation clause still lowers.
+    assert!(
+        parsed
+            .triggers
+            .iter()
+            .any(|trigger| trigger.phase == Some(Phase::Upkeep)),
+        "{parsed:#?}"
+    );
+    assert_eq!(serialized_unimplemented_count(&parsed.triggers), 0);
+}
+
+/// CR 607.2c + CR 707.2: Dual Nature's leaves-the-battlefield trigger exiles
+/// the tokens created with it; its line 2 still exiles the tokens with the
+/// leaving creature's name, with no creation link.
+#[test]
+fn dual_nature_exile_triggers_keep_their_two_readings() {
+    let parsed = parse_oracle_text(
+        DUAL_NATURE_ORACLE,
+        "Dual Nature",
+        &[],
+        &boon_strings(&["Enchantment"]),
+        &[],
+    );
+    let exiles: Vec<(&TriggerMode, &TargetFilter)> = parsed
+        .triggers
+        .iter()
+        .flat_map(|trigger| {
+            trigger_chain_effects(trigger)
+                .into_iter()
+                .map(move |effect| (&trigger.mode, effect))
+        })
+        .filter_map(|(mode, effect)| match effect {
+            Effect::ChangeZoneAll {
+                destination: Zone::Exile,
+                target,
+                ..
+            } => Some((mode, target)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        exiles.iter().map(|(_, target)| *target).collect::<Vec<_>>(),
+        vec![
+            &created_with_source_filter(vec![
+                FilterProp::Token,
+                FilterProp::SameNameAsParentTarget,
+            ]),
+            &created_with_source_filter(vec![
+                FilterProp::Token,
+                FilterProp::PutOntoBattlefieldWithSource,
+            ]),
+        ],
+        "{parsed:#?}"
+    );
+    assert_eq!(exiles[1].0, &TriggerMode::LeavesBattlefield);
+    assert_eq!(serialized_unimplemented_count(&parsed.triggers), 0);
+}
+
+/// CR 607.2c: Tetravus's exile choice reads the tokens created with it.
+#[test]
+fn tetravus_exile_reads_the_tokens_created_with_it() {
+    let parsed = parse_oracle_text(
+        TETRAVUS_ORACLE,
+        "Tetravus",
+        &boon_strings(&["flying"]),
+        &boon_strings(&["Artifact", "Creature"]),
+        &boon_strings(&["Construct"]),
+    );
+    let exiles: Vec<&TargetFilter> = parsed
+        .triggers
+        .iter()
+        .flat_map(trigger_chain_effects)
+        .filter_map(|effect| match effect {
+            Effect::ChangeZone {
+                destination: Zone::Exile,
+                target,
+                ..
+            } => Some(target),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        exiles,
+        vec![&created_with_source_filter(vec![
+            FilterProp::Token,
+            FilterProp::PutOntoBattlefieldWithSource,
+        ])],
+        "{parsed:#?}"
+    );
+    assert_eq!(serialized_unimplemented_count(&parsed.triggers), 0);
+}
+
+/// CR 607.2c: Faerie Artisans exiles the other tokens created with it.
+#[test]
+fn faerie_artisans_exiles_the_other_tokens_created_with_it() {
+    let parsed = parse_oracle_text(
+        FAERIE_ARTISANS_ORACLE,
+        "Faerie Artisans",
+        &boon_strings(&["flying"]),
+        &boon_strings(&["Creature"]),
+        &boon_strings(&["Faerie", "Artificer"]),
+    );
+    let [trigger] = parsed.triggers.as_slice() else {
+        panic!("expected one trigger: {parsed:#?}");
+    };
+    let effects = trigger_chain_effects(trigger);
+    let exiles: Vec<&TargetFilter> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::ChangeZoneAll {
+                destination: Zone::Exile,
+                target,
+                ..
+            } => Some(target),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        exiles,
+        vec![&created_with_source_filter(vec![
+            FilterProp::Another,
+            FilterProp::Token,
+            FilterProp::PutOntoBattlefieldWithSource,
+        ])],
+        "{effects:#?}"
+    );
+    // Reach guard: the copy that comes first still lowers.
+    assert!(
+        !matches!(effects.first(), Some(Effect::Unimplemented { .. }) | None),
+        "{effects:#?}"
+    );
+    assert_eq!(serialized_unimplemented_count(&parsed.triggers), 0);
+}
+
+/// CR 607.2c + CR 603.7: Arcane Artisan's delayed exile reads the tokens
+/// created with it.
+#[test]
+fn arcane_artisan_delayed_exile_reads_the_tokens_created_with_it() {
+    use crate::types::ability::DelayedTriggerCondition;
+    use crate::types::phase::Phase;
+
+    let parsed = parse_oracle_text(
+        ARCANE_ARTISAN_ORACLE,
+        "Arcane Artisan",
+        &[],
+        &boon_strings(&["Creature"]),
+        &boon_strings(&["Human", "Wizard"]),
+    );
+    let leaves: Vec<&Effect> = parsed
+        .triggers
+        .iter()
+        .filter(|trigger| trigger.mode == TriggerMode::LeavesBattlefield)
+        .flat_map(trigger_chain_effects)
+        .collect();
+    let [Effect::CreateDelayedTrigger {
+        condition: DelayedTriggerCondition::AtNextPhase { phase: Phase::End },
+        effect,
+        ..
+    }] = leaves.as_slice()
+    else {
+        panic!("expected one delayed end-step trigger: {leaves:#?}");
+    };
+    assert!(
+        matches!(
+            effect.effect.as_ref(),
+            Effect::ChangeZoneAll { destination: Zone::Exile, target, .. }
+                if *target == created_with_source_filter(vec![
+                    FilterProp::Token,
+                    FilterProp::PutOntoBattlefieldWithSource,
+                ])
+        ),
+        "{effect:#?}"
+    );
+}
+
+/// CR 607.2c: Form of the Stax Player's leaves-the-battlefield trigger
+/// sacrifices the tokens created with it.
+#[test]
+fn form_of_the_stax_player_sacrifice_reads_the_tokens_created_with_it() {
+    use crate::types::ability::SacrificeSelection;
+
+    let parsed = parse_oracle_text(
+        FORM_OF_THE_STAX_PLAYER_ORACLE,
+        "Form of the Stax Player",
+        &[],
+        &boon_strings(&["Enchantment"]),
+        &[],
+    );
+    let leaves: Vec<&Effect> = parsed
+        .triggers
+        .iter()
+        .filter(|trigger| trigger.mode == TriggerMode::LeavesBattlefield)
+        .flat_map(trigger_chain_effects)
+        .collect();
+    assert!(
+        matches!(
+            leaves.as_slice(),
+            [Effect::Sacrifice {
+                target,
+                count: SacrificeSelection::Count(QuantityExpr::Fixed { value: 1 }),
+                ..
+            }] if *target == created_with_source_filter(vec![
+                FilterProp::Token,
+                FilterProp::PutOntoBattlefieldWithSource,
+            ])
+        ),
+        "{leaves:#?}"
+    );
+}
+
+/// CR 607.2c names only "created with" and "put onto the battlefield with":
+/// Stangg, Echo Warrior's "Sacrifice all tokens created this way" gains no
+/// creation link.
+#[test]
+fn stangg_tokens_created_this_way_are_not_created_with_a_source() {
+    let parsed = parse_oracle_text(
+        STANGG_ECHO_WARRIOR_ORACLE,
+        "Stangg, Echo Warrior",
+        &[],
+        &boon_strings(&["Creature"]),
+        &boon_strings(&["Human", "Warrior"]),
+    );
+    let delayed: Vec<&Effect> = parsed
+        .triggers
+        .iter()
+        .flat_map(trigger_chain_effects)
+        .filter_map(|effect| match effect {
+            Effect::CreateDelayedTrigger { effect, .. } => Some(effect.effect.as_ref()),
+            _ => None,
+        })
+        .collect();
+    // Reach guard: the sacrifice clause still lowers to its existing effect.
+    assert!(
+        matches!(
+            delayed.as_slice(),
+            [Effect::Sacrifice { target, .. }]
+                if *target == created_with_source_filter(vec![FilterProp::Token])
+        ),
+        "{delayed:#?}"
+    );
+    assert!(
+        !serde_json::to_string(&parsed.triggers)
+            .expect("parsed triggers serialize")
+            .contains("PutOntoBattlefieldWithSource"),
+        "{parsed:#?}"
+    );
 }

@@ -1517,6 +1517,8 @@ fn apply_redirected_copy_batch(
     initial_created_ids: Vec<ObjectId>,
     events: &mut Vec<GameEvent>,
 ) -> CopyTokenApplyStatus {
+    // CR 607.2c + CR 614.6: every token of the modified creation event, including batches a replacement substituted or appended, is created with the source.
+    let creation_link = crate::game::exile_links::resolving_linked_ability_source(state);
     let mut created_ids = initial_created_ids;
     created_ids.reserve(final_count as usize);
     let mut copy = copy;
@@ -1560,6 +1562,7 @@ fn apply_redirected_copy_batch(
                 entry_timestamp,
                 resulting_tapped,
             );
+            token.linked_ability_source = creation_link;
             ObjectIncarnationRef::from_object(token)
         });
         if let Some(object) = created_reference {
@@ -1577,6 +1580,7 @@ fn apply_redirected_copy_batch(
                 entry_choices: Vec::new(),
                 resulting_next_object_id: state.next_object_id,
                 entry_zone: Some(zone),
+                linked_ability_source: creation_link,
                 cause,
             };
             state
@@ -1707,6 +1711,8 @@ fn apply_copy_token_batch_on_board(
         double_faced,
     } = copy;
     let name = values.name.clone();
+    // CR 607.2c + CR 614.6: every token of the modified creation event, including batches a replacement substituted or appended, is created with the source.
+    let creation_link = crate::game::exile_links::resolving_linked_ability_source(state);
     // CR 508.4: a resume carries the earlier ids so they are republished, but a
     // token's destination is selected by its ordinal among the tokens this call
     // creates, so the carried ids do not shift it.
@@ -1841,6 +1847,7 @@ fn apply_copy_token_batch_on_board(
                 entry_timestamp,
                 enter_tapped.resolve(tapped),
             );
+            token.linked_ability_source = creation_link;
             state.liminal_entries.insert(
                 token_id,
                 LiminalEntry {
@@ -1982,6 +1989,7 @@ fn apply_copy_token_batch_on_board(
                 entry_timestamp,
                 resulting_tapped,
             );
+            token.linked_ability_source = creation_link;
             // CR 707.9b: this seam applies its exceptions to the displayed face
             // later, through the pausable `apply_token_modifications`, so the
             // stored face takes them here, at the birth, before any of that
@@ -2228,6 +2236,7 @@ fn apply_copy_token_batch_on_board(
                 entry_choices,
                 resulting_next_object_id: state.next_object_id,
                 entry_zone: None,
+                linked_ability_source: creation_link,
                 cause,
             };
             state
@@ -2682,14 +2691,17 @@ pub(crate) fn continue_copy_token_after_entry_payment(
             // only). `from_object` carries no attribute snapshot, so the
             // latched answer cannot double-install at replay.
             let turn_number = state.turn_number;
+            // CR 607.2c: the creation link the birth latched on the entrant is
+            // journaled from the entrant, not recomputed at the resume.
             let live = state.objects.get(&token_id).map(|token| {
                 (
                     ObjectIncarnationRef::from_object(token),
                     token.timestamp,
                     token.entered_battlefield_turn.unwrap_or(turn_number),
+                    token.linked_ability_source,
                 )
             });
-            if let Some((object, entry_timestamp, entry_turn)) = live {
+            if let Some((object, entry_timestamp, entry_turn, linked_ability_source)) = live {
                 let cause = state.current_or_begin_rules_execution_node();
                 let body_modifications = if tail.copy.additional_modifications.is_empty() {
                     ResolvedCopyBodyModifications::NoExceptions
@@ -2711,6 +2723,7 @@ pub(crate) fn continue_copy_token_after_entry_payment(
                     entry_choices: vec![ChosenAttribute::Number(answer)],
                     resulting_next_object_id: state.next_object_id,
                     entry_zone: None,
+                    linked_ability_source,
                     cause,
                 };
                 state

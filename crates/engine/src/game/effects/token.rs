@@ -1985,6 +1985,8 @@ fn apply_create_token_batch(
     let prefix_len = initial_created_ids.len();
     let mut created_ids = initial_created_ids;
     created_ids.reserve(final_count as usize);
+    // CR 607.2c + CR 614.6: every token of the modified creation event, including batches a replacement substituted or appended, is created with the source.
+    let creation_link = crate::game::exile_links::resolving_linked_ability_source(state);
 
     for index in 0..final_count {
         let ch = &spec.characteristics;
@@ -2017,6 +2019,7 @@ fn apply_create_token_batch(
                 entry_timestamp,
                 resulting_tapped,
             );
+            obj.linked_ability_source = creation_link;
             ObjectIncarnationRef::from_object(obj)
         });
 
@@ -2062,6 +2065,7 @@ fn apply_create_token_batch(
                 entry_choices: Vec::new(),
                 resulting_next_object_id: state.next_object_id,
                 entry_zone: redirected_to,
+                linked_ability_source: creation_link,
                 cause,
             };
             state
@@ -2378,6 +2382,8 @@ pub fn apply_resolved_token_creation(
             command.resulting_tapped,
         ),
     }
+    // CR 607.2c: the recorded creation link, latched at the birth as the live seam latched it.
+    object.linked_ability_source = command.linked_ability_source;
 
     state.objects.insert(object_id, object);
     // allow-raw-zone: replay materializes a token birth, which has no from-zone move (CR 111.1 + CR 614.12).
@@ -3330,6 +3336,8 @@ pub(crate) fn commit_liminal_token_entry_with_replacement_state(
             // one past this id when it drew it, however many were drawn since.
             resulting_next_object_id: entry_ref.0 + 1,
             entry_zone: redirected_to,
+            // CR 607.2c: the link the liminal build latched on this object.
+            linked_ability_source: entry.object.projected().linked_ability_source,
             cause: state.current_or_begin_rules_execution_node(),
         }
     });

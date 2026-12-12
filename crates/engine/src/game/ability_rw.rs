@@ -2755,6 +2755,7 @@ fn legacy_filter_prop(p: &FilterProp) -> bool {
         | FilterProp::SaddledSource
         | FilterProp::CrewedThisTurn { .. }
         | FilterProp::ConvokedSource
+        | FilterProp::PutOntoBattlefieldWithSource
         | FilterProp::HasHasteOrControlledSinceTurnBegan
         | FilterProp::WithKeyword { .. }
         | FilterProp::HasKeywordKind { .. }
@@ -3051,6 +3052,8 @@ fn member_bound_filter_prop(p: &FilterProp) -> bool {
         // selector (chain-first via `chain_tracked_set_id`). Per-source published
         // storage ⇒ member-bound.
         FilterProp::InTrackedSet { .. } => true,
+        // CR 607.2c + CR 603.3b: membership is a per-source creation link; fail closed like the tracked-set and exiled-by-source reads.
+        FilterProp::PutOntoBattlefieldWithSource => true,
         // CR 601.2c + CR 608.2h: a declared-slot referent mirrors the fail-closed
         // `TargetFilter::ParentTargetSlot` classification, and its look-back leg reads
         // the referent's exit-time attachment record — member-bound.
@@ -4602,6 +4605,7 @@ fn filter_prop_operand_reads(prop: &FilterProp) -> RwProfile {
         | FilterProp::SaddledSource
         | FilterProp::CrewedThisTurn { .. }
         | FilterProp::ConvokedSource
+        | FilterProp::PutOntoBattlefieldWithSource
         | FilterProp::ProtectorMatches { .. }
         | FilterProp::HasHasteOrControlledSinceTurnBegan
         | FilterProp::WithKeyword { .. }

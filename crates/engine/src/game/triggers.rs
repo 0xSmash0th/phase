@@ -18805,6 +18805,7 @@ fn latched_property_kind(
         | FilterProp::SaddledSource
         | FilterProp::CrewedThisTurn { .. }
         | FilterProp::ConvokedSource
+        | FilterProp::PutOntoBattlefieldWithSource
         | FilterProp::ProtectorMatches { .. }
         | FilterProp::HasHasteOrControlledSinceTurnBegan
         | FilterProp::CanEnchant { .. }
@@ -21425,6 +21426,11 @@ fn filter_prop_binding_diverges(prop: &FilterProp, reader: BindingReader) -> boo
             BindingReader::DelayedTriggerFireTime => true,
             // CR 106.7 + CR 607.2a: the persistent link store is state.
             BindingReader::HypotheticalResolution(_) => false,
+        },
+        // CR 607.2c + CR 603.4: reads the resolving ability's push-time pair, which the fire-time leg does not carry.
+        FilterProp::PutOntoBattlefieldWithSource => match reader {
+            BindingReader::DelayedTriggerFireTime => true,
+            BindingReader::HypotheticalResolution(_) => true,
         },
 
         // ---- Binds IDENTICALLY on both legs. ----

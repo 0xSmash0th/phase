@@ -670,17 +670,8 @@ pub(crate) fn resolving_exile_supplier(
     state: &GameState,
     source_id: ObjectId,
 ) -> Option<ExileSupplier> {
-    let entry = state
-        .resolving_stack_entry
-        .as_ref()
-        .filter(|entry| entry.source_id == source_id)?;
-    let ability = match &entry.kind {
-        StackEntryKind::ActivatedAbility { ability, .. }
-        | StackEntryKind::TriggeredAbility { ability, .. } => ability,
-        StackEntryKind::Spell { .. }
-        | StackEntryKind::KeywordAction { .. }
-        | StackEntryKind::CombatDamage { .. } => return None,
-    };
+    let entry = resolving_ability_entry(state).filter(|entry| entry.source_id == source_id)?;
+    let ability = entry.ability()?;
     if matches!(entry.kind, StackEntryKind::TriggeredAbility { .. }) {
         if let Some(supplier) = printed_exile_supplier(state, source_id, ability) {
             return Some(ExileSupplier::Paired(supplier));
@@ -689,15 +680,46 @@ pub(crate) fn resolving_exile_supplier(
     match ability.source_ability_provenance()? {
         // CR 400.7 + CR 113.7a: the push-time capture names the object that
         // put the ability on the stack even after it changed zones.
-        AbilityProvenance::Characteristic(characteristic_set) => Some(ExileSupplier::Paired(
-            LinkedAbilitySource {
-                creator: ability.source_ref(state)?,
-                characteristic_set,
-            }
-            .into(),
-        )),
+        AbilityProvenance::Characteristic(_) => LinkedAbilitySource::of_ability(state, ability)
+            .map(|pair| ExileSupplier::Paired(pair.into())),
         AbilityProvenance::Granted => Some(ExileSupplier::Granted),
     }
+}
+
+/// CR 607.1 + CR 113.7a: the resolving stack entry when it is an activated or
+/// triggered ability, whatever its source; a spell, a keyword action and
+/// combat damage give `None`. [`resolving_exile_supplier`] narrows it to one
+/// source; [`resolving_linked_ability_source`] does not.
+pub(crate) fn resolving_ability_entry(state: &GameState) -> Option<&StackEntry> {
+    state
+        .resolving_stack_entry
+        .as_ref()
+        .filter(|entry| match &entry.kind {
+            StackEntryKind::ActivatedAbility { .. } | StackEntryKind::TriggeredAbility { .. } => {
+                true
+            }
+            StackEntryKind::Spell { .. }
+            | StackEntryKind::KeywordAction { .. }
+            | StackEntryKind::CombatDamage { .. } => false,
+        })
+}
+
+/// CR 607.2c + CR 607.1d + CR 614.6: the creation link a token born now
+/// latches: the pair ([`LinkedAbilitySource::of_ability`]) of the resolving
+/// activated or triggered ability, whatever source the batch being born
+/// names. A replaced creation event never happens and the modified event
+/// occurs instead (CR 614.6), so every batch of that modified event, one a
+/// replacement substituted or appended included, is a result of the resolving
+/// ability. `None` when no activated or triggered characteristic ability is
+/// resolving, and while a replacement's own work is running.
+pub(crate) fn resolving_linked_ability_source(state: &GameState) -> Option<LinkedAbilitySource> {
+    // CR 607.2c + CR 614.6 + CR 614.1c: a token a replacement's own work makes is the modified event of another event, not a result of the resolving ability.
+    if state.resolution_stack.has_taken_post_replacement_work() {
+        return None;
+    }
+    resolving_ability_entry(state)
+        .and_then(StackEntry::ability)
+        .and_then(|ability| LinkedAbilitySource::of_ability(state, ability))
 }
 
 /// CR 607.2a: A permission supplied by the object's characteristic activated
@@ -2496,6 +2518,134 @@ mod tests {
             ability.set_source_ability_provenance_recursive(Some(AbilityProvenance::Granted));
         });
         assert!(resolving_exile_supplier(&state, source).is_none());
+    }
+
+    /// The pair `resolving_as` pushes: the source at incarnation 4, own set.
+    fn pushed_pair(source: ObjectId) -> Option<LinkedAbilitySource> {
+        Some(LinkedAbilitySource {
+            creator: ObjectIncarnationRef::of(source, 4),
+            characteristic_set: CharacteristicSetRef::Own,
+        })
+    }
+
+    /// CR 607.1 + CR 607.5 + CR 113.7a + CR 400.7: the creation link of an
+    /// activated or triggered characteristic ability is its source's push-time
+    /// incarnation and set, after the live incarnation changes too; a granted
+    /// ability, one of unknown provenance and a spell give none.
+    #[test]
+    fn resolving_linked_ability_source_is_the_push_time_pair_of_a_characteristic_ability() {
+        let (mut state, source, _) = mirror_fixture(true, 0, CharacteristicSetRef::Own);
+        for kind in [ResolvingKind::Activated, ResolvingKind::Triggered] {
+            state.objects.get_mut(&source).unwrap().incarnation = 4;
+            resolving_as(&mut state, source, kind, |ability| {
+                ability.set_source_ability_provenance_recursive(Some(
+                    AbilityProvenance::Characteristic(CharacteristicSetRef::Own),
+                ));
+            });
+            assert_eq!(resolving_linked_ability_source(&state), pushed_pair(source));
+            state.objects.get_mut(&source).unwrap().incarnation = 5;
+            assert_eq!(
+                resolving_linked_ability_source(&state),
+                pushed_pair(source),
+                "CR 400.7: the push-time incarnation, not the live one"
+            );
+        }
+
+        resolving_as(&mut state, source, ResolvingKind::Activated, |ability| {
+            ability.set_source_ability_provenance_recursive(Some(AbilityProvenance::Granted));
+        });
+        assert_eq!(resolving_linked_ability_source(&state), None, "granted");
+        resolving_as(&mut state, source, ResolvingKind::Activated, |_| {});
+        assert_eq!(
+            resolving_linked_ability_source(&state),
+            None,
+            "unknown provenance"
+        );
+        resolving_as(&mut state, source, ResolvingKind::Spell, |ability| {
+            ability.set_source_ability_provenance_recursive(Some(
+                AbilityProvenance::Characteristic(CharacteristicSetRef::Own),
+            ));
+        });
+        assert_eq!(resolving_linked_ability_source(&state), None, "a spell");
+        state.resolving_stack_entry = None;
+        assert_eq!(
+            resolving_linked_ability_source(&state),
+            None,
+            "nothing resolving"
+        );
+    }
+
+    /// CR 607.2c + CR 614.6: the writer's selector reads the resolving entry
+    /// whatever source a batch names; the exile supplier keeps its source match.
+    #[test]
+    fn resolving_linked_ability_source_reads_the_entry_and_the_exile_supplier_its_source() {
+        let (mut state, source, _) = mirror_fixture(true, 0, CharacteristicSetRef::Own);
+        let other = create_object(
+            &mut state,
+            CardId(2),
+            PlayerId(0),
+            "Other".to_string(),
+            Zone::Battlefield,
+        );
+        resolving_characteristic(&mut state, source, CharacteristicSetRef::Own);
+        assert!(resolving_exile_supplier(&state, source).is_some());
+        assert!(
+            resolving_exile_supplier(&state, other).is_none(),
+            "the exile supplier answers only for the resolving entry's source"
+        );
+        assert_eq!(
+            resolving_linked_ability_source(&state),
+            pushed_pair(source),
+            "the writer's selector takes no source"
+        );
+    }
+
+    /// CR 607.2c + CR 614.6 + CR 614.1c: while a replacement's own work is
+    /// taken from a post-replacement drain, the writer's selector gives no
+    /// pair; with no drain or a Ready one it gives the pair. The exile supplier
+    /// is not gated.
+    #[test]
+    fn resolving_linked_ability_source_is_withheld_while_a_replacements_work_runs() {
+        use crate::types::ability::PostReplacementContinuation;
+        use crate::types::game_state::{DrainStatus, PostReplacementDrain, ResidentDrainPolicy};
+
+        let (mut state, source, _) = mirror_fixture(true, 0, CharacteristicSetRef::Own);
+        resolving_characteristic(&mut state, source, CharacteristicSetRef::Own);
+        assert_eq!(
+            resolving_linked_ability_source(&state),
+            pushed_pair(source),
+            "no drain"
+        );
+
+        let work = AbilityDefinition::new(
+            AbilityKind::Spell,
+            Effect::Draw {
+                count: QuantityExpr::Fixed { value: 1 },
+                target: TargetFilter::Controller,
+            },
+        );
+        assert!(state.install_post_replacement_drain(
+            PostReplacementDrain::ready(PostReplacementContinuation::Template(Box::new(work))),
+            ResidentDrainPolicy::KeepResident,
+        ));
+        assert_eq!(
+            resolving_linked_ability_source(&state),
+            pushed_pair(source),
+            "a Ready drain's work has not been taken"
+        );
+
+        for status in [DrainStatus::Dispatching, DrainStatus::Paused] {
+            state
+                .active_post_replacement_drains_mut()
+                .and_then(|drains| drains.resident_mut())
+                .expect("the resident drain")
+                .status = status.clone();
+            assert_eq!(resolving_linked_ability_source(&state), None, "{status:?}");
+            assert!(
+                resolving_exile_supplier(&state, source).is_some(),
+                "the exile supplier is not gated ({status:?})"
+            );
+        }
     }
 
     #[test]

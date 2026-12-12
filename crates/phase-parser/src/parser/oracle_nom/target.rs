@@ -5,7 +5,7 @@
 
 use nom::branch::alt;
 use nom::bytes::complete::tag;
-use nom::character::complete::{one_of, satisfy, space1};
+use nom::character::complete::{multispace0, one_of, satisfy, space1};
 use nom::combinator::{all_consuming, eof, map, map_opt, not, opt, peek, success, value, verify};
 use nom::multi::separated_list1;
 use nom::sequence::{preceded, terminated};
@@ -606,6 +606,34 @@ pub fn parse_self_reference(input: &str) -> OracleResult<'_, TargetFilter> {
         value(TargetFilter::SelfRef, tag("this attraction")),
         value(TargetFilter::SelfRef, tag("this source")),
     ))
+    .parse(input)
+}
+
+/// CR 607.2c: the "created with [this object]" suffix of a type phrase
+/// ("all tokens created with ~", "each token created with it", "any number of
+/// tokens created with this creature") names the objects the source's linked
+/// activated or triggered ability put onto the battlefield.
+///
+/// The self-reference goes through [`parse_self_reference`], the single
+/// authority, and must be the host (`SelfRef`): the granting-object
+/// placeholder is declined, because a granted ability is never the printed
+/// source this link reads. A word boundary must follow the self-reference, so
+/// "created with iterations" is not "created with it". Only the "created with"
+/// phrasing is recognized; "put onto the battlefield with [this object]" has
+/// no writer for nontoken permanents yet, so it is not parsed into this
+/// property.
+pub fn parse_created_with_source_suffix(input: &str) -> OracleResult<'_, FilterProp> {
+    value(
+        FilterProp::PutOntoBattlefieldWithSource,
+        (
+            multispace0,
+            tag("created with "),
+            verify(parse_self_reference, |filter| {
+                matches!(filter, TargetFilter::SelfRef)
+            }),
+            not(satisfy(|c: char| c.is_alphanumeric() || c == '_')),
+        ),
+    )
     .parse(input)
 }
 
@@ -2902,5 +2930,45 @@ mod tests {
             parse_demonstrative_attacker_referent("that artifact this combat if able").is_err(),
             "a noncreature noun cannot become an event attacker"
         );
+    }
+
+    /// CR 607.2c: the "created with [this object]" suffix on the class's
+    /// fragments after self-reference normalization (Saproling Burst and
+    /// Tombstone Stairwell "... created with this enchantment. They can't be
+    /// regenerated.", Arcane Artisan "... created with it at the beginning of
+    /// the next end step.", Tetravus "... created with this creature. If you
+    /// do, ..."). Each returns the property and leaves the rest to the caller.
+    #[test]
+    fn created_with_source_suffix_reads_the_host_self_reference() {
+        for (text, rest) in [
+            (" created with ~", ""),
+            (
+                " created with ~. they can't be regenerated.",
+                ". they can't be regenerated.",
+            ),
+            (
+                " created with it at the beginning of the next end step.",
+                " at the beginning of the next end step.",
+            ),
+            (" created with this creature. if you do", ". if you do"),
+        ] {
+            assert_eq!(
+                parse_created_with_source_suffix(text).unwrap(),
+                (rest, FilterProp::PutOntoBattlefieldWithSource),
+                "{text}"
+            );
+        }
+        // Stangg, Echo Warrior's "Sacrifice all tokens created this way" is not
+        // the CR 607.2c link; a word boundary must follow the self-reference;
+        // a granted ability's by-name reference to its granting object is not
+        // the printed source.
+        let granting = format!(" created with {GRANTING_SELF_PLACEHOLDER}");
+        for text in [
+            " created this way at the beginning of the next end step.",
+            " created with iterations",
+            granting.as_str(),
+        ] {
+            assert!(parse_created_with_source_suffix(text).is_err(), "{text:?}");
+        }
     }
 }

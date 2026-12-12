@@ -5397,6 +5397,22 @@ impl ResolutionStack {
         )
     }
 
+    /// CR 614.6 + CR 614.1c: a replacement's own work, or an entering object's
+    /// as-enters work, has been taken from a post-replacement drain and has not
+    /// finished. Unlike the positional draw-pair reads, this searches every
+    /// frame.
+    pub(crate) fn has_taken_post_replacement_work(&self) -> bool {
+        self.frames.iter().any(|frame| {
+            if let ResolutionFrame::PostReplacement(drains) = frame {
+                drains.drains().any(|drain| {
+                    matches!(drain.status, DrainStatus::Dispatching | DrainStatus::Paused)
+                })
+            } else {
+                false
+            }
+        })
+    }
+
     /// Returns the continuation immediately outside the active paused
     /// post-replacement/draw pair. This fixed three-frame relationship exists
     /// while a replacement-produced draw is paused for a choice: the

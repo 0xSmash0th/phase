@@ -45219,7 +45219,9 @@ impl GameState {
     /// field first (`players::spread_life_change`), and adds the rules amount to
     /// the acting player's per-turn gained or lost counter, saturating at
     /// `u32::MAX`, so a life change never fails here. Energy and player counters
-    /// keep the checked edit.
+    /// keep the checked edit. A player-counter edit escalates the layer cache
+    /// when a static reads a counter on a player (CR 611.3a); an energy edit
+    /// does not, since no static reads energy.
     pub fn apply_resolved_player_edit(
         &mut self,
         command: &ResolvedPlayerEditCommand,
@@ -45276,6 +45278,15 @@ impl GameState {
                         player.player_counters.insert(*kind, count);
                     }
                 }
+                // CR 122.1 + CR 611.3a: a static that reads a counter on a
+                // player is not locked in, so the one writer of a player
+                // counter escalates the layer cache when such a reader is
+                // live. Every add, proliferate, removal, lose-all, rad, ticket
+                // and debug edit, and the journal replay of each, lands here.
+                crate::game::layers::mark_layers_full_if_dimension_read_live(
+                    self,
+                    crate::game::layers::LayerInvalidationDimension::PlayerCounters,
+                );
             }
             ResolvedPlayerEdit::Speed { old, new } => {
                 if player.speed != *old {
